@@ -1,0 +1,9 @@
+# 负样例：form=tree 但缺 tree 子对象（加载必须 raise）
+version: 1
+stages:
+  - n: 3
+    name: 设计树
+    form: tree
+    prompt: prompts/03-design-tree.md
+    artifact: 07-迭代计划.md
+    l3: []

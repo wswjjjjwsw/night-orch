@@ -1,0 +1,14 @@
+# 负样例：form=node 却带了 tree 子对象（加载必须 raise）
+version: 1
+stages:
+  - n: 0
+    name: 问题界定
+    form: node
+    prompt: prompts/00-scope.md
+    artifact: 00-问题界定.md
+    l3: []
+    tree:
+      executor: kernel/bin/tree
+      argv: [run]
+      run_dir: staging/{req_id}/x
+      produces: out/x.md

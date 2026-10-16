@@ -1,0 +1,301 @@
+%% 十二环节外层编排 + 逻辑树内核 —— 类图（v3）
+%% 对应 rewrite-ARCH-2026-10-16.md §2.1 / §2.5 / §2.15
+%% 进程边界：Outer(Python 单进程) —— bin/tree 子进程 —— Kernel；所有模型调用经 LLAAT
+classDiagram
+  direction LR
+
+  %% ============ 数据模型（外层） ============
+  class StageSpec {
+    +int n
+    +str name
+    +str form
+    +list~int~ covers
+    +str prompt
+    +str artifact
+    +str gate
+    +list~str~ l3
+    +TreeBinding tree
+    +validate() void
+  }
+  note for StageSpec "form ∈ {node, tree}；covers = 吸收的原始环节号"
+  note for StageSpec "prompt 为 prompts/xx.md 引用；tree 仅 form=tree 时非空"
+
+  class TreeBinding {
+    +str executor
+    +list~str~ argv
+    +list~str~ argv_if_frame
+    +list~str~ input_globs
+    +list~str~ frame_globs
+    +str run_dir
+    +str produces
+    +str pending
+  }
+
+  class StageContext {
+    +str req_id
+    +Path staging_dir
+    +dict upstream
+    +dict env
+  }
+
+  class StageResult {
+    +str status
+    +str artifact
+    +str exit_class
+    +str notes
+    +list receipts
+  }
+  note for StageResult "status ∈ {ok, rework, env, abort}"
+  note for StageResult "exit_class ∈ {完成, 判据不过, 形状不合, 超时, 环境}"
+
+  StageSpec *-- TreeBinding : form=tree
+
+  %% ============ 外层编排 ============
+  class Decl {
+    +list~StageSpec~ stages
+    +list~int~ delivery
+    +int version
+    +load(path) Decl
+    +validate() void
+    +get(n) StageSpec
+  }
+
+  class Ledger {
+    +Path path
+    +append(event) void
+    +read() list~Event~
+    +current_stage(domain) int
+    +derive() dict
+  }
+  note for Ledger "path = staging/<req>/ledger.jsonl（只增事件流）"
+
+  class Orchestrator {
+    -Decl decl
+    -Ledger ledger
+    +run(req_id) int
+    +rerun(req_id, from_n) int
+    -compute_N() int
+    -freeze() void
+    -run_delivery() void
+  }
+
+  class Executor {
+    <<interface>>
+    +run(spec, ctx) StageResult
+  }
+
+  class NodeExecutor {
+    +run(spec, ctx) StageResult
+    -assemble_prompt() str
+    -call_model_via_llaat() str
+    -sieve() str
+    -judge() StageResult
+  }
+
+  class TreeExecutor {
+    +run(spec, ctx) StageResult
+    -gather_inputs() list~Path~
+    -build_argv() list~str~
+    -spawn_kernel() int
+    -read_produces() str
+  }
+
+  class Gate {
+    +check(name, artifact) int
+  }
+  note for Gate "rc: 0 收口 / 1 打回 / 2 材料错"
+
+  class PromptAsm {
+    +assemble(spec, ctx) str
+  }
+  note for PromptAsm "五层 L0..L4；默认预算 <=4000 字（P3 待测）"
+
+  class RescueO {
+    +on_tree_down(spec, err) void
+  }
+  note for RescueO "环节级救火（常开、主链、无开关）"
+
+  class Arb {
+    +resolve(conflicts) Decision
+  }
+  note for Arb "冲突裁决链 + 定向回环（arb）"
+
+  class Leo {
+    +final_review(stage) Verdict
+    +review_prompt_change(diff) Verdict
+  }
+  note for Leo "leo-profile 终审（pi 走 deepseek）"
+
+  class TreeProcess {
+    <<process boundary>>
+    +rc int
+  }
+  note for TreeProcess "kernel/bin/tree 子进程；rc ∈ {0,1,2,3,4}"
+
+  Decl "1" o-- "*" StageSpec
+  Orchestrator --> Decl : load
+  Orchestrator --> Ledger : read/append
+  Orchestrator ..> Executor : dispatch(form)
+  Orchestrator ..> Arb : 冲突裁决
+  Executor <|.. NodeExecutor
+  Executor <|.. TreeExecutor
+  NodeExecutor --> PromptAsm : assemble
+  NodeExecutor --> Gate : check
+  NodeExecutor ..> RescueO : 整树倒下
+  TreeExecutor ..> RescueO : 整树倒下
+  TreeExecutor ..> TreeProcess : spawn bin/tree
+  Orchestrator ..> Leo : 交付层终审
+  Executor ..> StageResult : returns
+
+  %% ============ 共享叶子包 ============
+  class LLAATClient {
+    +submit(task) TaskId
+    +claim() Task
+    +report(task_id, text, usage) void
+  }
+  note for LLAATClient "资源层客户端：排队/并发闸/机械判据/依赖/窗口"
+
+  class LLAAT {
+    <<service>>
+    +queue
+    +concurrency_gate
+    +mechanical_judge
+  }
+  note for LLAAT "~/mini/llaat/queue.py（★ 保留，不重写）"
+
+  class PiLog {
+    +record(beat, seconds, out_chars, tool_calls, fails) void
+  }
+  note for PiLog "pi-log.jsonl：40min~1h 单拍 = 该切分信号"
+
+  NodeExecutor ..> LLAATClient : 经它调模型
+  KernelCli ..> LLAATClient : 经它调模型
+  LLAATClient --> LLAAT : HTTP（不改其内部）
+
+  %% ============ 内层逻辑树内核 ============
+  class KernelCli {
+    +main(argv) int
+    +run(input, run_id, frame) int
+    +resume(run_dir) int
+  }
+
+  class Config {
+    +dict roles
+    +load(role_yaml) Config
+    +effective(role, act) dict
+    +apply_overrides(dict) void
+  }
+  note for Config "effective() 返回 11 旋钮"
+
+  class Nodes {
+    +dict fields
+    +transition(node, event) bool
+    +batch_view(tree) list
+  }
+  note for Nodes "fields = 20 字段表；transition = 状态机"
+
+  class Store {
+    +read_state(run_dir) dict
+    +write_state(run_dir, state) void
+    +append_jsonl(name, rec) void
+  }
+
+  class Contract {
+    +check(act, payload) bool
+    +violations_of(payload) list
+  }
+  note for Contract "四契约：merge / spawn / plan / leaf"
+
+  class HardGates {
+    +check(tree, node) list
+    +record(violation) void
+  }
+  note for HardGates "五道硬闸"
+
+  class Judge {
+    +mechanical(act, payload) str
+    +exit_class(err) str
+  }
+
+  class Prompts {
+    +assemble(role, act, ctx) str
+  }
+  note for Prompts "ctx_budget 只在此处使用"
+
+  class LLM {
+    -lock
+    +run(prompt, params) tuple
+    +backend
+  }
+  note for LLM "经 LLAAT 取执行权 → 起 pi → 取 (text, usage)"
+
+  class Session {
+    +new_session_id(node) str
+    +setup_agent_dir(run_dir) void
+    +read_history(sid) str
+  }
+
+  class Acts {
+    +plan(payload, node) void
+    +spawn(payload, node) void
+    +merge(payload, node) void
+    +leaf(payload, node) void
+  }
+
+  class Engine {
+    +run() int
+    -pick_node() Node
+    -run_act(node) void
+    -heartbeat(round) void
+    -should_stop() bool
+  }
+
+  class Audit {
+    +attach(engine) void
+    +full_review(tree) void
+    +shape_snapshot(tree) void
+  }
+  note for Audit "每 3 兄弟挂 1 只读审计枝；shape_snapshot = D10"
+
+  class RescueK {
+    +on_tree_down(tree, err) void
+  }
+  note for RescueK "树级救火（常开）：停住 → 拉 claude + timer"
+
+  class Land {
+    +write_doc(node_id, text) void
+    +collect_deliverables() void
+  }
+  note for Land "doc/<id>.md 与 out/"
+
+  class Report {
+    +pending_list() str
+    +rounds_log() void
+    +verdict() dict
+  }
+
+  class Recover {
+    +reconcile(run_dir) void
+  }
+
+  KernelCli --> Config
+  KernelCli --> Engine
+  Engine --> Nodes
+  Engine --> Store
+  Engine --> Contract
+  Engine --> HardGates
+  Engine --> Judge
+  Engine --> Prompts
+  Engine --> Acts
+  Engine --> Audit
+  Engine --> LLM
+  Engine --> Session
+  Engine --> Land
+  Engine --> Report
+  Engine ..> RescueK : 整树倒下
+  KernelCli --> Recover
+  Prompts --> Config
+  LLM ..> LLAATClient : 取执行权
+  LLM ..> PiLog : 每拍落账
+  Land ..> Report : documents
+  Audit ..> Nodes : read-only snapshot

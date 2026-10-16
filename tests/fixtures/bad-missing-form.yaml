@@ -1,0 +1,8 @@
+# 负样例：缺 form（加载必须 raise）
+version: 1
+stages:
+  - n: 0
+    name: 问题界定
+    prompt: prompts/00-scope.md
+    artifact: 00-问题界定.md
+    l3: []

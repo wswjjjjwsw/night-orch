@@ -1,0 +1,25 @@
+# 最小合法样例（一个 node + 一个 tree）
+version: 1
+delivery: []
+stages:
+  - n: 0
+    name: 问题界定
+    form: node
+    covers: [0]
+    prompt: prompts/00-scope.md
+    artifact: 00-问题界定.md
+    gate: stage-close
+    l3: []
+  - n: 3
+    name: 设计树
+    form: tree
+    covers: [3, 4, 5, 6, 7]
+    prompt: prompts/03-design-tree.md
+    artifact: 07-迭代计划.md
+    gate: stage-close
+    l3: []
+    tree:
+      executor: kernel/bin/tree
+      argv: [run, --input, "{input}"]
+      run_dir: staging/{req_id}/tree-s3
+      produces: out/迭代计划.md

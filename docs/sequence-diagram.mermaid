@@ -1,0 +1,117 @@
+%% 十二环节外层编排 + 逻辑树内核 —— 时序图（v3）
+%% 对应 rewrite-ARCH-2026-10-16.md §2.3 / §2.4 / §2.10 / §2.16
+%% 三段：① 编排器主循环（经 LLAAT）② tree 环节外包内核 ③ node 环节 + 救火分支
+sequenceDiagram
+  autonumber
+  actor Human as 人/launchd
+  participant CLI as orch.cli
+  participant Decl as Decl(YAML)
+  participant Led as Ledger(jsonl)
+  participant Orch as Orchestrator
+  participant Disp as Executor.dispatch
+  participant NE as NodeExecutor
+  participant TE as TreeExecutor
+  participant LLC as LLAATClient
+  participant LLAAT as LLAAT(资源层)
+  participant PAsm as PromptAsm
+  participant LLM as pi(子进程)
+  participant Kernel as kernel/bin/tree(子进程)
+  participant Eng as 内核 Engine
+  participant Acts as 内核 Acts
+  participant Aud as 内核 Audit
+  participant Store as 内核 Store
+  participant Resc as Rescue(常开)
+  participant Gate as Gate
+
+  Note over Human,Kernel: ① 编排器主循环（一段 = 一个环节；模型调用经 LLAAT 转线性）
+
+  Human->>CLI: bin/orch run --req-id R
+  CLI->>Decl: load(stages.yaml)
+  Note over Decl: 非法 YAML（缺 form / 缺 tree 子对象）加载即 raise
+  Decl->>Decl: validate()
+  Decl-->>CLI: [StageSpec]
+  CLI->>Orch: run(R)
+  loop while 未走完
+    Orch->>Led: read()
+    Led-->>Orch: 事件流
+    Note over Orch: compute_N = min{ n | status != verified }
+    Orch->>Orch: compute_N()
+    Orch->>Disp: dispatch(spec.form)
+    alt form == node
+      Disp-->>Orch: NodeExecutor
+    else form == tree
+      Disp-->>Orch: TreeExecutor
+    end
+
+    Note over Orch,Kernel: ② 一环内：node 或 tree，都回同一个 StageResult
+
+    alt node 环节
+      Orch->>NE: run(spec, ctx)
+      NE->>PAsm: assemble(spec, ctx)
+      Note over PAsm: 五层 L0..L4，默认预算 <=4000 字
+      PAsm-->>NE: prompt
+      NE->>LLC: submit(task)
+      LLC->>LLAAT: 排队 + 并发闸
+      LLAAT-->>LLC: 授予执行权
+      LLC->>LLM: 起 pi -p ... --session-id sid
+      LLM-->>LLC: (text, usage)
+      LLC->>LLAAT: report(task_id, text, usage)
+      LLC-->>NE: text
+      NE->>NE: sieve(typebox)
+      NE->>Gate: check(spec.gate, text)
+      Note over Gate: rc: 0 收口 / 1 打回 / 2 材料错
+      Gate-->>NE: rc
+      NE-->>Orch: StageResult
+    else tree 环节
+      Orch->>TE: run(spec, ctx)
+      TE->>TE: gather_inputs(input_globs)
+      TE->>TE: build_argv(spec.tree.argv)
+      TE->>Kernel: spawn bin/tree run --input in --run-id rid
+      activate Kernel
+      Kernel->>Eng: run()
+      Eng->>Store: read_state()
+      loop 每轮一拍
+        Eng->>PAsm: assemble(role_prompt + context + 契约段)
+        Eng->>LLC: submit(task)
+        LLC->>LLAAT: 排队 + 并发闸
+        LLAAT-->>LLC: 授予执行权
+        LLC->>LLM: 起 pi -p
+        LLM-->>LLC: (text, usage)
+        LLC->>LLAAT: report
+        LLC-->>Eng: payload
+        Eng->>Acts: plan / spawn / merge / leaf
+        Acts->>Store: append_jsonl + write_state
+        Note over Eng,Aud: 每 3 兄弟挂 1 只读审计枝（不长树）
+        Eng->>Aud: attach()
+      end
+      Eng->>Store: write verdict.json
+      Eng-->>Kernel: rc 0（root=完成且有产物）
+      Kernel-->>TE: rc + produces / pending
+      deactivate Kernel
+      Note over TE: out/迭代计划.md 非空 ⇒ ok
+      TE->>TE: read_produces()
+      TE-->>Orch: StageResult
+    end
+
+    Orch->>Orch: case res.status
+    alt ok
+      Orch->>Led: append(stage_submit, N, verified, artifact)
+      Orch->>Orch: N++
+    else rework
+      Orch->>Orch: 打回本环节（N 不变）
+    else env / abort
+      Note over Orch,Resc: 判"是否整树倒下"
+      alt 整树倒下
+        Orch->>Resc: 立即停住 + 拉 claude（常开、无开关）
+        Resc->>Resc: 强制 timer（~10min 查进度）
+        Note over Resc: 注入 prompt「不要质疑模型能力，从工程学上解决」
+        Resc-->>Orch: 介入产出回主链
+      else 非整树倒下
+        Orch->>Orch: 退避重试 / 降级（不整树陪葬）
+      end
+    end
+  end
+  Orch->>Orch: freeze()
+  Note over Orch,Human: 全环节 verified ⇒ 尾段串行起 08→09→10（接 leo-profile 终审）
+  Orch->>Human: 交付
+  Orch-->>CLI: exit 0
