@@ -39,6 +39,7 @@ EV_STAGE_ABORT = "stage_abort"        # 撞墙（墙钟/步数上限）
 EV_QUEUE_DEGRADED = "queue_degraded"  # LLAAT 降级（欠账上冒）
 EV_REDO = "redo"                      # 冲突裁决链的定向回环（arb）
 EV_RESCUE = "rescue"                  # 救火/介入（停住 + 拉 claude + timer）
+EV_OVERRIDE = "override"              # 逐单覆盖（per-req，读 REQ/<req_id>.md 的应用记录）
 EV_FREEZE = "freeze"                  # 全环节 verified => 冻结
 EV_DELIVERY_SUBMIT = "delivery_submit"
 EV_DELIVERY_VERIFIED = "delivery_verified"

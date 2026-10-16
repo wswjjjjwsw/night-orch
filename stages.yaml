@@ -70,7 +70,10 @@ stages:
       executor: kernel/bin/tree            # 内层逻辑树内核的启动器
       argv: [run, --input, "{input}", --run-id, "{run_id}"]
       argv_if_frame: [--frame, "{frame}"]
-      input_globs: ["00-*.md", "01-*.md", "02-*.md"]
+      input_globs: ["00-*.md", "01-*.md", "02-*.md", "src-*.md"]
+      # ★ 环节 3 一并「吃」原始材料 src-*.md：交底材料（如 REQ/react-loop 的
+      #   src-81-*.md / src-89-*.md）是设计树要细化的对象本体，必须喂给树。
+      #   glob 不命中（无 src-*.md 的需求）时自然为空，对其它需求无副作用。
       frame_globs: []
       run_dir: staging/{req_id}/tree-s3
       produces: out/迭代计划.md

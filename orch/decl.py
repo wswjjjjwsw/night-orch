@@ -13,7 +13,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
 
@@ -172,6 +172,35 @@ class StageSpec:
                    artifact=artifact, gate=gate, l3=l3, tree=tree)
 
 
+def _stage_to_raw(s: StageSpec) -> Dict[str, Any]:
+    """把一个 :class:`StageSpec` 还原成 :meth:`Decl.from_dict` 能吃的原始 dict。
+
+    ★ 与 :meth:`StageSpec.from_dict` / :meth:`TreeBinding.from_dict` **严格互逆**，
+      只用于「逐单覆盖重建」（:meth:`Decl.without`），保证重建后校验口径一致。
+    """
+    d: Dict[str, Any] = {
+        "n": s.n, "name": s.name, "form": s.form, "covers": list(s.covers),
+        "prompt": s.prompt, "artifact": s.artifact, "l3": list(s.l3),
+    }
+    if s.gate is not None:
+        d["gate"] = s.gate
+    if s.tree is not None:
+        t: Dict[str, Any] = {
+            "executor": s.tree.executor, "argv": list(s.tree.argv),
+            "run_dir": s.tree.run_dir, "produces": s.tree.produces,
+        }
+        if s.tree.argv_if_frame:
+            t["argv_if_frame"] = list(s.tree.argv_if_frame)
+        if s.tree.input_globs:
+            t["input_globs"] = list(s.tree.input_globs)
+        if s.tree.frame_globs:
+            t["frame_globs"] = list(s.tree.frame_globs)
+        if s.tree.pending:
+            t["pending"] = s.tree.pending
+        d["tree"] = t
+    return d
+
+
 @dataclass
 class Decl:
     """整张 stages.yaml 的只读模型。"""
@@ -209,6 +238,25 @@ class Decl:
                         f"环节号 {c} 被多条 stage 重复 covers（{m[c]} 与 {s.n}）")
                 m[c] = s.n
         return m
+
+    # ---- 逐单覆盖（per-req override）----
+    def without(self, skip: Iterable[int]) -> "Decl":
+        """返回**去掉指定环节号**的新 :class:`Decl`（不改本对象、不改真源文件）。
+
+        ★ 用途：per-req 覆盖（见 ``orch.req``）。例如 ``EXPLORE_ENTRY_SOP=off``
+          ⇒ 去掉 ``-1`` 入口 SOP 环节。被去掉的环节：不进 ``stages``、从 ``delivery``
+          一并剔除；其 ``covers`` 随之消失（covers 唯一性由重建时重新校验）。
+
+        重建仍走 :meth:`from_dict`，故**结构与校验与加载真源完全同一口径**。
+        """
+        sk = {int(x) for x in skip}
+        raw = {
+            "version": self.version,
+            "delivery": [d for d in self.delivery if d not in sk],
+            "stages": [_stage_to_raw(s) for s in self.stages if s.n not in sk],
+            "meta": dict(self.meta),
+        }
+        return Decl.from_dict(raw, source=self.source)
 
     # ---- 加载 / 校验 ----
     @classmethod

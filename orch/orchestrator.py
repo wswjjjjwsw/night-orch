@@ -30,10 +30,11 @@ from orch.executor import (
     EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT,
     ST_ABORT, ST_ENV, ST_OK, ST_REWORK, StageContext, StageResult, dispatch)
 from orch.ledger import (
-    EV_DELIVERY_SUBMIT, EV_DELIVERY_VERIFIED, EV_FREEZE, EV_REDO, EV_RESCUE,
-    EV_STAGE_ABORT, EV_STAGE_ENV, EV_STAGE_REWORK, EV_STAGE_SUBMIT,
+    EV_DELIVERY_SUBMIT, EV_DELIVERY_VERIFIED, EV_FREEZE, EV_OVERRIDE, EV_REDO,
+    EV_RESCUE, EV_STAGE_ABORT, EV_STAGE_ENV, EV_STAGE_REWORK, EV_STAGE_SUBMIT,
     EV_STAGE_VERIFIED, ST_VERIFIED, Ledger)
 from orch.leo import DELIVER_REVIEW_STAGES, Leo, LlaatLeoRunner, collect_prompt_inputs
+from orch.req import Req
 from orch.rescue import StageRescue
 
 RC_OK = 0
@@ -41,6 +42,9 @@ RC_NEED_HUMAN = 1
 RC_USAGE = 2
 RC_ENV = 3
 RC_WALL = 4
+
+# 入口 SOP 被跳过时，写进 FINAL.md 的机械锚点（非静默；见 prompts/-1-entry.md 硬规矩）
+SOP_SKIPPED_MARK = "<!-- ORCH:ENTRY_SOP_SKIPPED -->"
 
 
 @dataclass
@@ -83,11 +87,16 @@ class Orchestrator:
 
     def __init__(self, decl: Decl, root: Any, client: Any,
                  config: Optional[OrchConfig] = None, *,
-                 leo: Any = None, rescue: Any = None, arb: Any = None):
+                 leo: Any = None, rescue: Any = None, arb: Any = None,
+                 req_dir: Any = None):
         self.decl = decl
         self.root = Path(root)
         self.client = client
         self.config = config or OrchConfig.from_env()
+        # 逐单覆盖真源目录（REQ/<req_id>.md）；缺省 <root>/REQ。测试可注入临时目录。
+        self.req_dir = Path(req_dir) if req_dir is not None else (self.root / "REQ")
+        # 本条需求（run() 里加载；供交付层「入口 SOP 未走」的非静默标注用）。
+        self.req: Optional[Req] = None
         # 环节级救火 / 仲裁 / leo-profile 终审（§2.10 / §2.11 / §2.14）。
         # 可在构造时注入（测试用桩）；缺省在 run() 里按 staging 目录惰性建（见 _ensure_helpers）。
         self.leo = leo
@@ -130,6 +139,59 @@ class Orchestrator:
             print(f"  ⚖ prompt 改动 → leo-profile 终审：verdict={v.verdict}"
                   f"（kind=prompt_change，runner={type(self.leo.runner).__name__}）")
 
+    # ------------------------------------------------------- 逐单覆盖（per-req）
+    def _apply_req_overrides(self, req: Req, ledger: Ledger) -> Decl:
+        """把 ``REQ/<req_id>.md`` 的**逐单覆盖**应用到 decl，返回**生效 decl**。
+
+        覆盖只对本条需求生效，**绝不回写** ``stages.yaml``（两者互不写，见 ``orch.req``）。
+        目前支持：
+          * ``EXPLORE_ENTRY_SOP=off`` ⇒ 去掉 ``-1`` 入口 SOP 环节（跳过，**但不静默**）；
+          * ``SKIP_STAGES=1,2``       ⇒ 逐单跳过指定环节号。
+
+        ★ 非静默：凡读到 ``REQ`` 文件（或有实际跳过）即在 ledger 记一条 ``override`` 事件，
+          「入口 SOP 未走」另在交付层由 :meth:`_annotate_entry_sop` 写进 FINAL.md。
+        """
+        skip: List[int] = list(req.skip_stages)
+        if req.entry_sop_off and (-1) in self.decl.domain:
+            skip.append(-1)
+        skip = sorted({n for n in skip if n in self.decl.domain})
+        effective = self.decl.without(skip) if skip else self.decl
+        if req.has_file or skip:
+            ledger.append(EV_OVERRIDE, req_id=req.req_id,
+                          entry_sop=("off" if req.entry_sop_off else "on"),
+                          skipped=skip,
+                          source=(str(req.path) if req.path is not None else None))
+            if skip:
+                print(f"  逐单覆盖：REQ/{req.req_id}.md ⇒ 跳过环节 {skip}"
+                      f"（入口 SOP {'关' if req.entry_sop_off else '开'}）")
+        return effective
+
+    def _annotate_entry_sop(self, ctx: StageContext, ledger: Ledger) -> None:
+        """★ 非静默：若入口 SOP 被跳过 ⇒ 在 FINAL.md 写明「SOP 未走」。
+
+        依据 ``prompts/-1-entry.md`` 的硬规矩（``EXPLORE_ENTRY_SOP=off`` 时可跳过，
+        但**不许静默**：FINAL.md 必须写明「SOP 未走」）。
+        本步是**驱动器**行为（代码渲染，非模型自由发挥）；幂等：已标注则不重复写。
+        """
+        req = self.req
+        if req is None or not req.entry_sop_off or not self.decl.delivery:
+            return
+        final = ctx.staging_dir / "FINAL.md"
+        if not final.exists():
+            print("  ⚠ 入口 SOP 未走，但 FINAL.md 不存在 ⇒ 无法标注（如实报告）")
+            return
+        text = final.read_text(encoding="utf-8")
+        if SOP_SKIPPED_MARK in text:
+            return
+        note = (
+            "\n\n---\n" + SOP_SKIPPED_MARK + "\n"
+            "> ⚠ **入口 SOP 未走**（`EXPLORE_ENTRY_SOP=off`）：本单未经 `-1` 入口 agent，"
+            f"原始诉求由 `REQ/{req.req_id}.md` 承载（首行为模糊需求本体）。\n")
+        final.write_text(text.rstrip() + note, encoding="utf-8")
+        ledger.append(EV_OVERRIDE, req_id=req.req_id, entry_sop="off",
+                      annotated_final=str(final))
+        print(f"  ✔ 入口 SOP 未走 ⇒ 已在 FINAL.md 写明（{SOP_SKIPPED_MARK}）")
+
     # ---------------------------------------------------------------- 上下文
     def stage_context(self, req_id: str, staging_dir: Path, **kw: Any) -> StageContext:
         return StageContext(req_id=req_id, root=self.root, staging_dir=Path(staging_dir),
@@ -151,6 +213,10 @@ class Orchestrator:
         staging = self.root / "staging" / req_id
         staging.mkdir(parents=True, exist_ok=True)
         ledger = Ledger.at(staging / "ledger.jsonl")
+        # ★ 逐单覆盖（per-req）：先读 REQ/<req_id>.md（若有）→ 应用到 decl；
+        #   本条 run 全程用「生效 decl」（domain / delivery / get 均据它）。
+        self.req = Req.load(self.root, req_id, req_dir=self.req_dir)
+        self.decl = self._apply_req_overrides(self.req, ledger)
         ctx = self.stage_context(req_id, staging)
         self._ensure_helpers(staging)
         if not dry_run:
@@ -287,6 +353,8 @@ class Orchestrator:
         ledger.write_view()
         rc = self._run_delivery(ctx, ledger)
         if rc == RC_OK:
+            # ★ 非静默：入口 SOP 若被逐单跳过 ⇒ 在 FINAL.md 写明「SOP 未走」。
+            self._annotate_entry_sop(ctx, ledger)
             if self.decl.delivery:
                 final = ctx.staging_dir / "FINAL.md"
                 print(f"  ✔ 冻结 + 交付完成；FINAL.md = {final}"

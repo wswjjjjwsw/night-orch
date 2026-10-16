@@ -25,7 +25,8 @@ orch.cli（Python，单进程）          ← 编排层
 ~/night/orch/
 ├── stages.yaml        ★ 外层唯一真源（环节清单 + prompt 引用 + 形态）
 ├── orch/              外层编排 Python 包
-│   ├── decl.py          读 YAML + 校验 + StageSpec + covers
+│   ├── decl.py          读 YAML + 校验 + StageSpec + covers（含 without() 逐单去环节）
+│   ├── req.py           逐单需求读取（REQ/<req_id>.md：首行本体 + 白名单覆盖指令）
 │   ├── ledger.py        事件溯源账本（append + 派生视图 + 三态读）
 │   ├── orchestrator.py  薄编排器（算 N + 分派 + 推进 + 冻结/交付尾段）
 │   ├── executor.py      统一接口 StageExecutor + StageResult + dispatch
@@ -55,6 +56,30 @@ orch.cli（Python，单进程）          ← 编排层
 ├── runs/ · staging/   运行目录
 └── _legacy/           旧件留档位（只挪不删、可恢复）
 ```
+
+## 逐单覆盖（per-req）
+
+`stages.yaml` 是**全局流程**的唯一真源；`REQ/<req_id>.md` 是**单条需求**的真源。
+两者**互不写**：REQ 只覆盖本条需求，绝不回写 `stages.yaml`（`orch/req.py`）。
+
+`REQ/<req_id>.md` 约定：
+
+- **首行** = 模糊需求本体（逐字，无模板）；
+- 其后任意处可写**白名单覆盖指令** `KEY=VALUE`（白名单外的 `KEY=VALUE` 一律忽略）：
+
+| 指令 | 取值 | 作用 |
+|---|---|---|
+| `EXPLORE_ENTRY_SOP` | `on` / `off` | `off` ⇒ 跳过 `-1` 入口 SOP 环节（**不许静默**：ledger 记 `override`，FINAL.md 写明「SOP 未走」） |
+| `SKIP_STAGES` | `1,2` | 逐单跳过指定环节号（逗号 / 空格分隔） |
+
+```bash
+# 例：REQ/react-loop.md 首行是那句模糊需求，正文写 EXPLORE_ENTRY_SOP=off
+bin/orch run --req-id react-loop    # ⇒ 跳过 -1；README/ledger/FINAL 均可见「SOP 未走」
+```
+
+环节 `3`（设计树）的 `input_globs` 含 `src-*.md`：交底材料（如 `src-81-*.md` /
+`src-89-*.md`）是设计树要细化的对象本体，随上游产物一并喂给树；无 `src-*.md` 的需求
+glob 自然为空、无副作用。
 
 ## 环境
 

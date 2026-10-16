@@ -36,6 +36,7 @@ class TestValidDecl(unittest.TestCase):
         self.assertIsNotNone(s3.tree)
         self.assertEqual(s3.tree.executor, "kernel/bin/tree")
         self.assertIn("00-*.md", s3.tree.input_globs)
+        self.assertIn("src-*.md", s3.tree.input_globs)   # ★ 环节 3 吃原始材料 src-*.md
 
     def test_covers_map(self):
         cm = self.decl.covers_map()
@@ -66,6 +67,40 @@ class TestValidMinimal(unittest.TestCase):
         d = Decl.load(FIX / "minimal-valid.yaml")
         self.assertEqual(d.domain, [0, 3])
         self.assertEqual(d.get(3).covers, [3, 4, 5, 6, 7])
+
+
+class TestWithout(unittest.TestCase):
+    """★ 逐单覆盖：Decl.without(skip) 去环节，不改原名、不改真源文件。"""
+
+    def setUp(self) -> None:
+        self.decl = Decl.load(STAGES)
+
+    def test_去掉入口SOP_不改原对象(self):
+        eff = self.decl.without([-1])
+        self.assertNotIn(-1, eff.domain)
+        self.assertEqual(eff.main_domain, [0, 1, 2, 3])
+        self.assertIn(-1, self.decl.domain)            # 原名不变
+
+    def test_去掉delivery环节_从delivery一并剔除(self):
+        eff = self.decl.without([9])
+        self.assertNotIn(9, eff.domain)
+        self.assertEqual(eff.delivery, [8, 10])
+
+    def test_空跳过_等价(self):
+        self.assertEqual(self.decl.without([]).domain, self.decl.domain)
+
+    def test_covers随被去环节消失(self):
+        eff = self.decl.without([3])                   # 3 covers 3..7
+        self.assertNotIn(3, eff.domain)
+        cm = eff.covers_map()
+        for c in (3, 4, 5, 6, 7):
+            self.assertNotIn(c, cm)
+
+    def test_重建保留tree绑定(self):
+        eff = self.decl.without([-1])
+        s3 = eff.get(3)
+        self.assertEqual(s3.tree.executor, "kernel/bin/tree")
+        self.assertIn("src-*.md", s3.tree.input_globs)
 
 
 class TestInvalidDecl(unittest.TestCase):

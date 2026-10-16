@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -13,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from common.claude import DryLauncher  # noqa: E402
 from orch.decl import Decl  # noqa: E402
-from orch.ledger import Ledger, ST_VERIFIED  # noqa: E402
+from orch.ledger import EV_OVERRIDE, Ledger, ST_PENDING, ST_VERIFIED  # noqa: E402
 from orch.orchestrator import (  # noqa: E402
     RC_ENV, RC_NEED_HUMAN, RC_OK, RC_WALL, Orchestrator, OrchConfig)
 from orch.rescue import StageRescue  # noqa: E402
@@ -136,6 +137,75 @@ class TestStubRun(unittest.TestCase):
         self.assertEqual(led.status(3), ST_VERIFIED)
         produces = self.staging / "tree-s3" / "out" / "迭代计划.md"
         self.assertTrue(produces.exists() and produces.stat().st_size > 0)
+
+
+class TestPerReqOverride(unittest.TestCase):
+    """★ 逐单覆盖：REQ/<req_id>.md 的 EXPLORE_ENTRY_SOP=off ⇒ 跳过 -1 入口 SOP，且非静默。"""
+
+    def setUp(self) -> None:
+        self.req = "t01-" + uuid.uuid4().hex[:8]
+        self.staging = ROOT / "staging" / self.req
+        self.tmp_req = Path(tempfile.mkdtemp(prefix="orch-reqdir-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.staging, ignore_errors=True)
+        shutil.rmtree(self.tmp_req, ignore_errors=True)
+
+    @staticmethod
+    def _decl() -> Decl:
+        raw = {"version": 1, "delivery": [9], "stages": [
+            {"n": -1, "name": "入口SOP", "form": "node", "covers": [-1],
+             "prompt": "prompts/-1-entry.md", "artifact": "ENTRY.md",
+             "gate": "entry-check", "l3": []},
+            {"n": 0, "name": "问题界定", "form": "node", "covers": [0],
+             "prompt": "prompts/00-scope.md", "artifact": "00-问题界定.md",
+             "gate": "stage-close", "l3": []},
+            {"n": 9, "name": "压缩交付", "form": "node", "covers": [9],
+             "prompt": "prompts/09-deliver.md", "artifact": "FINAL.md",
+             "gate": "deliver-gate", "l3": []},
+        ]}
+        return Decl.from_dict(raw)
+
+    def _write_req(self, text: str) -> None:
+        (self.tmp_req / f"{self.req}.md").write_text(text, encoding="utf-8")
+
+    def test_入口SOP_off_跳过_且非静默(self):
+        self._write_req("细化我的超大型 react 系统\n\n---\n\n"
+                        "本单 EXPLORE_ENTRY_SOP=off（入口 SOP 跳过）。\n")
+        stub = StubLlaat()
+        orch = Orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
+        rc = orch.run(self.req)
+        self.assertEqual(rc, RC_OK)
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        self.assertEqual(led.status(-1), ST_PENDING)       # -1 被跳过（从未提交）
+        self.assertEqual(led.status(0), ST_VERIFIED)
+        self.assertEqual(led.status(9), ST_VERIFIED)
+        self.assertEqual([c["tags"]["stage"] for c in stub.calls], [0, 9])  # 只跑 0/9
+        # 非静默：ledger 记 override 事件
+        self.assertIn(EV_OVERRIDE, [e.event for e in led.read()])
+        # 非静默：FINAL.md 写明「SOP 未走」
+        final = (self.staging / "FINAL.md").read_text(encoding="utf-8")
+        self.assertIn("SOP 未走", final)
+
+    def test_无REQ文件_不跳过(self):
+        stub = StubLlaat()
+        orch = Orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
+        rc = orch.run(self.req)
+        self.assertEqual(rc, RC_OK)
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        self.assertEqual(led.status(-1), ST_VERIFIED)      # 正常跑 -1
+        self.assertNotIn(EV_OVERRIDE, [e.event for e in led.read()])
+
+    def test_SKIP_STAGES_跳过指定环节(self):
+        self._write_req("一句话需求\n\nSKIP_STAGES=0\n")
+        stub = StubLlaat()
+        orch = Orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
+        rc = orch.run(self.req)
+        self.assertEqual(rc, RC_OK)
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        self.assertEqual(led.status(0), ST_PENDING)        # 0 被逐单跳过
+        self.assertEqual(led.status(-1), ST_VERIFIED)      # -1 正常
+        self.assertEqual([c["tags"]["stage"] for c in stub.calls], [-1, 9])
 
 
 if __name__ == "__main__":
