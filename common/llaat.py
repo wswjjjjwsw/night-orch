@@ -120,13 +120,27 @@ class LlaatClient:
 
     # ---------------------------------------------------------------- 写（提交）
     def submit(self, req: Dict[str, Any]) -> str:
-        """提交一个任务，@returns task_id。被拒收 => LlaatRejected。"""
+        """提交一个任务，@returns task_id。被拒收 => LlaatRejected。
+
+        ★ tier 默认 ``instant``（2026-10-17 修；本方法是三个提交方法（submit /
+        submit_text / submit_agent）的**唯一收口点**，故默认在此补一次即可）：
+        ``~/mini/llaat/queue.py`` 的规则是「``tier`` 不填 ⇒ 按 ``priority`` 推：
+        interactive ⇒ instant，其余 ⇒ night」；接纳闸为
+        ``if not (tier == "instant" or admitted_in_window or window_open): 挂起``。
+        本流水线要「即时执行、纯串行」（架构 §2），若不显式给 ``tier``，任务会掉进
+        ``night``，**闭窗时一律挂起**（实测：``/plan`` 里任务全是 ``night``、``queued``
+        单调增长、``running`` 恒 0）。故默认补 ``tier="instant"``；
+        **调用方显式给了 ``tier`` 则不覆盖**（``setdefault``）。
+        """
         if not isinstance(req, dict) or not req:
             raise LlaatError("submit 的 req 必须是非空对象")
         body = dict(req)
         tags = dict(body.get("tags") or {})
         tags.setdefault("src", self.src)
         body["tags"] = tags
+        # ★ tier 默认 instant：闭窗时 night 会挂起；本流水线要即时执行。
+        #   显式传入的 tier 不被覆盖。
+        body.setdefault("tier", "instant")
         st, obj = self._request("POST", "/submit", body=body)
         if st == 400:
             raise LlaatRejected(str(obj.get("rejected") or "被 LLAAT 拒收"))
@@ -138,13 +152,19 @@ class LlaatClient:
         return tid
 
     def submit_text(self, prompt: str, judge: Dict[str, Any], **kw: Any) -> str:
-        """提交 kind=text 任务（本地执行器做纯文本转换，判据机械）。"""
+        """提交 kind=text 任务（本地执行器做纯文本转换，判据机械）。
+
+        ``tier`` 默认 ``instant``（由 :meth:`submit` 补；显式传入则不覆盖）。
+        """
         req: Dict[str, Any] = {"prompt": prompt, "judge": judge, "kind": "text"}
         req.update(kw)
         return self.submit(req)
 
     def submit_agent(self, prompt: str, workdir: str, **kw: Any) -> str:
-        """提交 kind=agent 任务（跑一次 agent 会话；判据=退出码 0 + 产物齐全）。"""
+        """提交 kind=agent 任务（跑一次 agent 会话；判据=退出码 0 + 产物齐全）。
+
+        ``tier`` 默认 ``instant``（由 :meth:`submit` 补；显式传入则不覆盖）。
+        """
         req: Dict[str, Any] = {"prompt": prompt, "workdir": workdir,
                                "kind": "agent", "agent": kw.pop("agent", "pi")}
         req.update(kw)

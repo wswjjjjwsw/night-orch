@@ -43,5 +43,43 @@ class TestLlaatReadOnly(unittest.TestCase):
         self.assertNotIn("pi-coding-agent", src)
 
 
+class TestSubmitTierDefault(unittest.TestCase):
+    """★ tier 默认 instant（闭窗不被挂起）；显式传入不覆盖。全程离线（不联网、不起进程）。"""
+
+    @staticmethod
+    def _install_capture(cli):
+        seen = {}
+
+        def fake_request(method, path, body=None, timeout=None):
+            seen["method"] = method
+            seen["path"] = path
+            seen["body"] = body
+            return 202, {"id": "tid-1"}
+
+        cli._request = fake_request            # 只替换本实例的 HTTP 底层
+        return seen
+
+    def test_submit_agent_默认补_instant(self):
+        cli = LlaatClient()
+        seen = self._install_capture(cli)
+        tid = cli.submit_agent("hi", workdir=".")
+        self.assertEqual(tid, "tid-1")
+        self.assertEqual(seen["path"], "/submit")
+        self.assertEqual(seen["body"].get("tier"), "instant")     # ★ 默认补 instant
+        self.assertEqual(seen["body"]["tags"]["src"], "orch")     # 原有默认仍在
+
+    def test_submit_text_默认补_instant(self):
+        cli = LlaatClient()
+        seen = self._install_capture(cli)
+        cli.submit_text("hi", {"kind": "any"})
+        self.assertEqual(seen["body"].get("tier"), "instant")
+
+    def test_显式tier_不被覆盖(self):
+        cli = LlaatClient()
+        seen = self._install_capture(cli)
+        cli.submit_agent("hi", workdir=".", tier="night")         # 调用方显式给
+        self.assertEqual(seen["body"].get("tier"), "night")       # 不被覆盖
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
