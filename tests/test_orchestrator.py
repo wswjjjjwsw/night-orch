@@ -1,6 +1,7 @@
 """tests.test_orchestrator —— 桩 LLAAT 下跑编排：推进 / 中间物 / 冻结交付 / 失败分类。"""
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import unittest
@@ -21,6 +22,20 @@ STAGES = ROOT / "stages.yaml"
 
 def _cfg(verbose: bool = False, max_rework: int = 2, max_env_retry: int = 2) -> OrchConfig:
     return OrchConfig(max_rework=max_rework, max_env_retry=max_env_retry, verbose=verbose)
+
+
+def _tree_decl(executor: str) -> Decl:
+    """只含一个 n=3 form=tree 环节的 decl（executor 可指定）。"""
+    return Decl.from_dict({"version": 1, "delivery": [], "stages": [
+        {"n": 3, "name": "设计推敲", "form": "tree", "covers": [3],
+         "prompt": "prompts/03-design-tree.md", "artifact": "07-迭代计划.md",
+         "gate": "stage-close", "l3": [],
+         "tree": {"executor": executor,
+                  "argv": ["run", "--input", "{input}", "--run-id", "{run_id}"],
+                  "input_globs": ["00-*.md"],
+                  "run_dir": "staging/{req_id}/tree-s3",
+                  "produces": "out/迭代计划.md", "pending": "out/未决清单.md"}},
+    ]})
 
 
 class TestStubRun(unittest.TestCase):
@@ -92,14 +107,31 @@ class TestStubRun(unittest.TestCase):
         self.assertEqual(rc, RC_NEED_HUMAN)
 
     def test_tree环节_环境不可用硬停(self):
-        decl = Decl.load(STAGES)
+        # ★ T04 已接线 tree 执行器；此处用「执行体缺失」构造环境不可用 ⇒ 硬停 RC_ENV。
+        decl = _tree_decl("kernel/bin/__missing__")
         stub = StubLlaat()
         orch = Orchestrator(decl, ROOT, stub, _cfg())
-        rc = orch.run(self.req, floor=3)                  # 直接从 tree 环节开始
+        rc = orch.run(self.req)
         self.assertEqual(rc, RC_ENV)
         led = Ledger.at(self.staging / "ledger.jsonl")
         self.assertNotEqual(led.status(3), ST_VERIFIED)
-        self.assertEqual(len(stub.calls), 0)              # tree 不经桩客户端
+        self.assertEqual(len(stub.calls), 0)              # tree 不经桩客户端（走子进程）
+
+    def test_tree环节_离线跑通(self):
+        # ★ 端到端：外层 → kernel/bin/tree 子进程（离线桩 runner）→ 读回 produces ⇒ verified。
+        decl = _tree_decl("kernel/bin/tree")
+        stub = StubLlaat()
+        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        os.environ["ORCH_TREE_OFFLINE"] = "1"
+        try:
+            rc = orch.run(self.req)
+        finally:
+            os.environ.pop("ORCH_TREE_OFFLINE", None)
+        self.assertEqual(rc, RC_OK)
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        self.assertEqual(led.status(3), ST_VERIFIED)
+        produces = self.staging / "tree-s3" / "out" / "迭代计划.md"
+        self.assertTrue(produces.exists() and produces.stat().st_size > 0)
 
 
 if __name__ == "__main__":

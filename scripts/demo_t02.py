@@ -120,22 +120,28 @@ def a4_rerun() -> None:
           f"（-1、0 被跳过）")
 
 
-def a5_tree_未接() -> None:
-    _banner("验收5 · dispatch('tree') 在内核未接（T04）时返回明确错误")
+def a5_tree_未就绪() -> None:
+    # ★ T04 已接线 tree 执行器（真实内核 = kernel/bin/tree）；此处仍验证【内核未就绪时
+    #   明确报错、绝不当成功】—— 用一个不存在的执行体路径构造「未就绪」。
+    _banner("验收5 · dispatch('tree') 在内核未就绪（启动器缺失）时返回明确错误")
+    from dataclasses import replace
     decl = Decl.load(STAGES)
     ctx = StageContext(req_id="demo-a5", root=ROOT,
                        staging_dir=ROOT / "staging" / "demo-a5",
                        decl=decl, client=StubLlaat())
     ex = dispatch(decl.get(3), ctx)
     print(f"dispatch(环节 3, form=tree) → {type(ex).__name__}")
-    res = ex.run(decl.get(3), ctx)
-    print(f"  run() → status={res.status!r} exit_class={res.exit_class!r}")
+    spec = decl.get(3)
+    bad = replace(spec, tree=replace(spec.tree, executor="kernel/bin/__missing__"))
+    res = ex.run(bad, ctx)
+    print(f"  run()（内核未就绪）→ status={res.status!r} exit_class={res.exit_class!r}")
     print(f"  ok（是否当成功）= {res.ok}")
     print(f"  notes = {res.notes}")
+    print("注：T04 已接线 tree 执行器；内核未就绪时仍【明确报错、绝不当成功】。")
 
 
 def main() -> int:
-    a1_推_1到2(); a2_node_中间物(); a3_闸三码(); a4_rerun(); a5_tree_未接()
+    a1_推_1到2(); a2_node_中间物(); a3_闸三码(); a4_rerun(); a5_tree_未就绪()
     print("\n全部演示结束（离线，未触碰真 LLAAT / 未起任何进程）。")
     return 0
 
