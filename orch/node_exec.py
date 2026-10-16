@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 from common.clock import monotonic
+from common.llaat import LlaatError, LlaatUnreachable
 from common.pi_log import PiLog
 from orch.executor import (
     EXIT_DONE, EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE,
@@ -35,14 +36,23 @@ class NodeExecutor:
         # ---- 2 经 LLAAT 调模型（拍）----
         #   node = 一次 pi 无状态会话（§2.6/§2.7）：提交 kind=agent，workdir=staging/<req>；
         #   判据分两层：LLAAT 机械判据（退出码 0，形状层）+ 收口闸（内容层，见第 5 步）。
-        tid = ctx.client.submit_agent(
-            prompt, workdir=str(ctx.staging_dir), agent="pi",
-            tags={"stage": spec.n, "name": spec.name, "artifact": spec.artifact,
-                  "form": spec.form},
-            expect_files=[])
-        if ctx.verbose:
-            print(f"    LLAAT submit(kind=agent) → task {tid}")
-        task = ctx.client.wait(tid)
+        #   ★ §2.9 环境类：LLAAT 不可达/协议错一律**归类为 StageResult**，绝不抛裸异常
+        #     （否则点火壳会以裸 traceback + rc=1 崩，而非设计的 rc=3）。
+        try:
+            tid = ctx.client.submit_agent(
+                prompt, workdir=str(ctx.staging_dir), agent="pi",
+                tags={"stage": spec.n, "name": spec.name, "artifact": spec.artifact,
+                      "form": spec.form},
+                expect_files=[])
+            if ctx.verbose:
+                print(f"    LLAAT submit(kind=agent) → task {tid}")
+            task = ctx.client.wait(tid)
+        except LlaatUnreachable as exc:               # 环境类 ⇒ 退避/救火 ⇒ rc=3
+            self._log(ctx, spec, t0, 0, 0, fails=1, note=f"LLAAT 不可达:{exc}")
+            return StageResult(ST_ENV, None, EXIT_ENV, f"LLAAT 不可达：{exc}")
+        except LlaatError as exc:                     # 拒收/协议错 ⇒ 该轮不算数 ⇒ rc 形状
+            self._log(ctx, spec, t0, 0, 0, fails=1, note=f"LLAAT 拒绝:{exc}")
+            return StageResult(ST_REWORK, None, EXIT_SHAPE, f"LLAAT 拒收/协议错：{exc}")
         state = str(task.get("state"))
         receipts: List[Dict[str, Any]] = [
             {"task_id": tid, "state": state, "prompt_chars": len(prompt)}]

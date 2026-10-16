@@ -7,3 +7,5 @@ staging/*
 !staging/.gitkeep
 _legacy/*
 ! _legacy/.gitkeep
+# orch 进程互斥锁（运行时生成，不入库）
+.nightly.lock
