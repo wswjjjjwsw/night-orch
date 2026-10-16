@@ -18,27 +18,11 @@ from typing import Any, Dict, Optional
 
 from common.claude import (
     INJECT_PROMPT, ClaudeLauncher, ClaudeResult, ClaudeLaunchError,
-    TreeDownSignals, whole_tree_down)
+    TreeDownSignals, whole_tree_down, DryLauncher)
 from common.clock import now_iso
 from kernel.acts import Tree
 
 __all__ = ["DryLauncher", "RescueOutcome", "TreeRescue"]
-
-
-class DryLauncher:
-    """★ 默认启动器：只记录「要拉 claude」这一事实，**不起任何进程**。
-
-    保证「自动拉人」这段在未被显式打桩时也不会真的拉起 claude、不耗额度。
-    """
-
-    def describe(self) -> Dict[str, Any]:
-        return {"cmd": [], "dry": True, "interval_s": None, "timeout_s": None,
-                "inject_prompt": INJECT_PROMPT}
-
-    def launch(self, prompt: str = INJECT_PROMPT, **kw: Any) -> ClaudeResult:
-        return ClaudeResult(started=False, timed_out=False, exit_code=None,
-                            output="", injected_prompt=prompt, checks=0,
-                            cmd=[], started_at=now_iso(), ended_at=now_iso())
 
 
 @dataclass

@@ -1,0 +1,93 @@
+"""tests.test_orch_rescue —— A2 环节级救火时序（★ 假 claude，绝不真拉）。"""
+from __future__ import annotations
+
+import json
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from common.claude import (  # noqa: E402
+    INJECT_PROMPT, ClaudeLauncher, DryLauncher, TreeDownSignals)
+from orch.decl import StageSpec  # noqa: E402
+from orch.rescue import StageRescue  # noqa: E402
+
+
+def _fake_claude(dirpath: Path) -> Path:
+    """假 claude：把注入 prompt 落盘自证，然后 sleep（等超时 killpg）。"""
+    p = dirpath / "fake_claude.sh"
+    p.write_text(
+        "#!/bin/sh\n"
+        "printf '%s' \"$ORCH_RESCUE_PROMPT\" > \"$ORCH_RESCUE_LOG\"\n"
+        "sleep 30\n", encoding="utf-8")
+    p.chmod(p.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return p
+
+
+def _spec(n: int = 0) -> StageSpec:
+    return StageSpec(n=n, name="问题界定", form="node", covers=[n],
+                     prompt="prompts/00-scope.md", artifact="00-问题界定.md",
+                     gate="stage-close", l3=[])
+
+
+def _events(path: Path):
+    return [json.loads(l)["event"] for l in path.read_text(encoding="utf-8").splitlines()
+            if l.strip()]
+
+
+class TestStageRescue(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+
+    def test_默认_dry_不起进程(self):
+        rs = StageRescue(self.d)                 # 默认 DryLauncher
+        self.assertIsInstance(rs.launcher, DryLauncher)
+        out = rs.on_tree_down(_spec(), err="boom",
+                              signals=TreeDownSignals(env_exhausted=True))
+        self.assertTrue(out.down)
+        self.assertTrue(out.stopped)             # 立即停住
+        self.assertFalse(out.launched)           # dry：没真拉
+        events = _events(self.d / "rescue.jsonl")
+        self.assertIn("stop", events)
+        self.assertNotIn("timeout_killpg", events)
+
+    def test_假claude_全时序(self):
+        marker = self.d / "m.txt"
+        launcher = ClaudeLauncher(cmd=[str(_fake_claude(self.d))], interval_s=0.05,
+                                  timeout_s=2.0, env={"ORCH_RESCUE_LOG": str(marker)})
+        rs = StageRescue(self.d, launcher=launcher)
+        out = rs.on_tree_down(_spec(3), err="boom",
+                              signals=TreeDownSignals(root_blocked=True, env_exhausted=True))
+        # 整条链：停住 → 拉起 → timer → 超时 killpg
+        self.assertTrue(out.down and out.stopped and out.launched and out.timed_out)
+        self.assertTrue(out.inject_ok)
+        self.assertGreaterEqual(out.checks, 1)
+        self.assertEqual(marker.read_text(encoding="utf-8"), INJECT_PROMPT)   # 注入逐字
+        events = _events(self.d / "rescue.jsonl")
+        self.assertLess(events.index("stop"), events.index("launched"))       # 停住在先
+        self.assertIn("timeout_killpg", events)
+        self.assertGreaterEqual(events.count("timer"), 1)
+
+    def test_非整树倒下_什么都不做(self):
+        rs = StageRescue(self.d)
+        out = rs.on_tree_down(_spec(), err="x", signals=TreeDownSignals())
+        self.assertFalse(out.down)
+        self.assertFalse(out.stopped)
+        self.assertFalse((self.d / "rescue.jsonl").exists())
+
+    def test_注入prompt_逐字(self):
+        rs = StageRescue(self.d)
+        self.assertEqual(rs.inject, "不要质疑模型能力，从工程学上解决")
+
+    def test_describe(self):
+        d = StageRescue(self.d).describe()
+        self.assertEqual(d["inject_prompt"], INJECT_PROMPT)
+        self.assertTrue(d["launcher"]["dry"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

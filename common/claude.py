@@ -36,6 +36,7 @@ __all__ = [
     "whole_tree_down",
     "ClaudeResult",
     "ClaudeLauncher",
+    "DryLauncher",
 ]
 
 # ★ 注入 prompt（Leo 原话，逐字；禁止 claude 从模型层面谈问题）
@@ -270,3 +271,31 @@ class ClaudeLauncher:
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
+
+
+class DryLauncher:
+    """★ 安全默认启动器：只记录「要拉 claude」这一事实，**不起任何进程**。
+
+    为什么默认是 Dry：救火是**常开**（判「整树倒下」⇒ 停住 ⇒ 拉 claude）——
+    「停住」与「判定」永远发生；唯一的风险点只在「真起 claude 进程」这一步。
+    把默认做成 Dry，保证**离线电池 / 单测 / 开发自测**里这条链即便被触发，
+    也**绝不真拉 claude、不耗用户额度**（团队硬规矩）。真 run 由调用方显式注入
+    真 :class:`ClaudeLauncher`（或设 ``ORCH_CLAUDE_CMD``）。
+
+    它满足与 :class:`ClaudeLauncher` 相同的 ``describe()`` / ``launch()`` 形状，
+    因此可被 kernel 与 orch 两处的救火模块**无差别**地当作 launcher 使用。
+    """
+
+    def __init__(self, *, inject_prompt: str = INJECT_PROMPT) -> None:
+        self.inject_prompt = inject_prompt
+
+    def describe(self) -> Dict[str, Any]:
+        return {"cmd": [], "dry": True, "interval_s": None, "timeout_s": None,
+                "inject_prompt": self.inject_prompt}
+
+    def launch(self, prompt: str = INJECT_PROMPT, **kw: Any) -> ClaudeResult:
+        """不起进程，直接回一个「没拉」的结果（injected_prompt 仍逐字带上，便于自证）。"""
+        ts = now_iso()
+        return ClaudeResult(started=False, timed_out=False, exit_code=None,
+                            output="", injected_prompt=prompt, checks=0,
+                            cmd=[], started_at=ts, ended_at=ts)

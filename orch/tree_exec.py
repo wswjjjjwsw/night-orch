@@ -94,8 +94,17 @@ class TreeExecutor:
 
         # ★ rc + 产物双判：produces 存在且非空 ⇒ ok（§2.9）
         if rc == 0 and body.strip():
-            return StageResult(ST_OK, str(produces_path), EXIT_DONE,
-                               f"内核收拢成功（produces {len(body)} 字，rc=0）", receipts)
+            # ★ T05 收口（§2.8）：把内核 produces 落到外层声明的产物路径 staging/<req>/<artifact>
+            #   —— 内核只管出 out/迭代计划.md，外层声明的 07-迭代计划.md 由这里收口而来。
+            outer = ctx.staging_dir / spec.artifact
+            outer.parent.mkdir(parents=True, exist_ok=True)
+            outer.write_text(body if body.endswith("\n") else body + "\n",
+                             encoding="utf-8")
+            receipts[-1]["produces_path"] = str(produces_path)
+            receipts[-1]["outer_artifact"] = str(outer)
+            return StageResult(ST_OK, str(outer), EXIT_DONE,
+                               f"内核收拢成功（produces {len(body)} 字，rc=0；"
+                               f"收口 → {spec.artifact}）", receipts)
         if rc in (0, 1) and not body.strip():
             return StageResult(ST_REWORK, None, EXIT_SHAPE,
                                f"内核 rc={rc} 但 produces 缺失/为空（{produces_path}）"

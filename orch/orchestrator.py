@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -22,14 +23,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from common.clock import now_iso
+from common.claude import TreeDownSignals
+from orch.arb import Arb
 from orch.decl import Decl, StageSpec
 from orch.executor import (
     EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT,
     ST_ABORT, ST_ENV, ST_OK, ST_REWORK, StageContext, StageResult, dispatch)
 from orch.ledger import (
-    EV_DELIVERY_SUBMIT, EV_DELIVERY_VERIFIED, EV_FREEZE, EV_STAGE_ABORT,
-    EV_STAGE_ENV, EV_STAGE_REWORK, EV_STAGE_SUBMIT, EV_STAGE_VERIFIED,
-    ST_VERIFIED, Ledger)
+    EV_DELIVERY_SUBMIT, EV_DELIVERY_VERIFIED, EV_FREEZE, EV_REDO, EV_RESCUE,
+    EV_STAGE_ABORT, EV_STAGE_ENV, EV_STAGE_REWORK, EV_STAGE_SUBMIT,
+    EV_STAGE_VERIFIED, ST_VERIFIED, Ledger)
+from orch.leo import DELIVER_REVIEW_STAGES, Leo
+from orch.rescue import StageRescue
 
 RC_OK = 0
 RC_NEED_HUMAN = 1
@@ -77,11 +82,26 @@ class Orchestrator:
     """薄编排器。一个前台进程，不后台常驻、不 daemon。"""
 
     def __init__(self, decl: Decl, root: Any, client: Any,
-                 config: Optional[OrchConfig] = None):
+                 config: Optional[OrchConfig] = None, *,
+                 leo: Any = None, rescue: Any = None, arb: Any = None):
         self.decl = decl
         self.root = Path(root)
         self.client = client
         self.config = config or OrchConfig.from_env()
+        # 环节级救火 / 仲裁 / leo-profile 终审（§2.10 / §2.11 / §2.14）。
+        # 可在构造时注入（测试用桩）；缺省在 run() 里按 staging 目录惰性建（默认「安全 dry」）。
+        self.leo = leo
+        self.rescue = rescue
+        self.arb = arb
+
+    def _ensure_helpers(self, staging_dir: Path) -> None:
+        """按 staging 目录惰性建三个协作件（缺省全部「安全 dry」：不起任何进程）。"""
+        if self.rescue is None:
+            self.rescue = StageRescue(staging_dir)
+        if self.arb is None:
+            self.arb = Arb(staging_dir)
+        if self.leo is None:
+            self.leo = Leo(staging_dir)
 
     # ---------------------------------------------------------------- 上下文
     def stage_context(self, req_id: str, staging_dir: Path, **kw: Any) -> StageContext:
@@ -105,6 +125,7 @@ class Orchestrator:
         staging.mkdir(parents=True, exist_ok=True)
         ledger = Ledger.at(staging / "ledger.jsonl")
         ctx = self.stage_context(req_id, staging)
+        self._ensure_helpers(staging)
 
         full = self.decl.main_domain
         domain = [n for n in full if (floor is None or n >= floor)]
@@ -131,7 +152,7 @@ class Orchestrator:
             if res.ok:
                 executed += 1
                 continue
-            return self._map_failure(spec, res)
+            return self._map_failure(spec, res, ctx, ledger)
 
         # 退出主循环 = 本域全 verified；但冻结要求【全主推进域】都 verified
         if all(ledger.status(n) == ST_VERIFIED for n in full):
@@ -192,10 +213,11 @@ class Orchestrator:
             return res
 
     # ---------------------------------------------------------------- 失败分类
-    def _map_failure(self, spec: StageSpec, res: StageResult) -> int:
+    def _map_failure(self, spec: StageSpec, res: StageResult,
+                     ctx: StageContext, ledger: Ledger) -> int:
         if res.exit_class == EXIT_ENV:
             print(f"  ✗ 环节 N={spec.n} 环境类失败耗尽：{res.notes}")
-            self._rescue_hook(spec, res)
+            self._rescue_hook(spec, res, ctx, ledger)
             return RC_ENV
         if res.exit_class in (EXIT_JUDGE, EXIT_SHAPE):
             print(f"  ✗ 环节 N={spec.n} 内容类失败（{res.exit_class}）：{res.notes}"
@@ -206,14 +228,25 @@ class Orchestrator:
             return RC_WALL
         return RC_ENV
 
-    def _rescue_hook(self, spec: StageSpec, res: StageResult) -> None:
-        """环节级救火 hook（常开、主链内、无开关；§2.10）。
+    def _rescue_hook(self, spec: StageSpec, res: StageResult,
+                     ctx: StageContext, ledger: Ledger) -> None:
+        """环节级救火（常开、主链内、无开关；§2.10）。
 
-        T05 将接 orch/rescue.py：判「整树倒下」→ 停住 → 拉 claude（强制 timer
-        + 注入 prompt「不要质疑模型能力，从工程学上解决」）→ 介入产出回主链。
+        判「整树倒下」⇒ **停住** ⇒ 拉 claude（强制 timer + 注入 prompt
+        「不要质疑模型能力，从工程学上解决」）。判定与拉起共用 ``common.claude``；
+        缺省 :class:`orch.rescue.StageRescue` 用 **DryLauncher**（绝不真拉 claude）。
         """
-        print("    [救火 hook] 环节级救火常开、主链内、无开关 —— T05 接 orch/rescue.py"
-              "（拉 claude + 强制 timer + 注入 prompt）")
+        signals = TreeDownSignals(env_exhausted=True, root_blocked=True,
+                                  detail=str(res.notes)[:200])
+        rs = self.rescue if self.rescue is not None else StageRescue(ctx.staging_dir)
+        outcome = rs.on_tree_down(spec, res, signals=signals, cwd=str(ctx.staging_dir))
+        ledger.append(EV_RESCUE, n=spec.n, why=outcome.why, stopped=outcome.stopped,
+                      launched=outcome.launched, timed_out=outcome.timed_out,
+                      inject_ok=outcome.inject_ok, checks=outcome.checks)
+        print(f"    [救火] 环节 N={spec.n} 判「整树倒下」⇒ 停住 ⇒ 拉 claude"
+              f"（常开、主链内）｜stopped={outcome.stopped} launched={outcome.launched} "
+              f"timed_out={outcome.timed_out} checks={outcome.checks} "
+              f"inject_ok={outcome.inject_ok}")
 
     # ---------------------------------------------------------------- 冻结/交付
     def _finalize(self, ctx: StageContext, ledger: Ledger) -> int:
@@ -231,10 +264,19 @@ class Orchestrator:
         return rc
 
     def _run_delivery(self, ctx: StageContext, ledger: Ledger) -> int:
-        """尾段：交付层（8/9/10）串行起（不进主推进循环；接 leo-profile 终审在 T05）。"""
+        """尾段：交付层（8/9/10）串行起 + ⑧⑩ 接 leo-profile 终审 + 仲裁定向回环。
+
+        交付层不进主推进循环，由编排器尾段串行起（§2.3 / §2.6）。
+        ★ ⑧（通篇审核）与 ⑩（忠实性审核）是 leo-profile 的判点（§2.14）；
+          交付层审核产出的 ``must_fix[]`` 与 leo-profile 的 ``must_fix`` 一并交
+        :meth:`orch.arb.Arb.resolve` 裁决，得「定向回环点」并落 ``arbitration.jsonl``
+          —— 回环由后续 ``rerun --from <target>`` 执行（**非全量重跑**，§2.12）。
+        """
         if not self.decl.delivery:
             return RC_OK
-        print(f"  尾段：串行起交付层 {self.decl.delivery}（leo-profile 终审在 T05 接）")
+        print(f"  尾段：串行起交付层 {self.decl.delivery}"
+              f"（⑧/⑩ 接 leo-profile 终审；§2.14）")
+        conflicts: List[Any] = []
         for n in self.decl.delivery:
             spec = self.decl.get(n)
             print(f"  ▶ 交付 N={n}｜{spec.name}（产物 {spec.artifact}，收口闸 {spec.gate}）")
@@ -242,5 +284,50 @@ class Orchestrator:
                                       submit_ev=EV_DELIVERY_SUBMIT,
                                       verify_ev=EV_DELIVERY_VERIFIED)
             if not res.ok:
-                return self._map_failure(spec, res)
+                return self._map_failure(spec, res, ctx, ledger)
+            # ★ leo-profile 终审（交付层 ⑧⑩ 的判者）
+            if spec.n in DELIVER_REVIEW_STAGES:
+                lv = self._leo_review(spec, res, ctx)
+                conflicts.extend(list(lv.must_fix or []))
+                # ★ 审核产物自身的 must_fix（⑧/⑩ 的定向回环指令）
+                conflicts.extend(self._conflicts_from_artifact(spec, res))
+        # ★ 仲裁：有冲突 ⇒ 裁决链 + 定向回环（§2.11）
+        if conflicts:
+            return self._arbitrate(conflicts, ctx, ledger)
         return RC_OK
+
+    # ---------------------------------------------------- 交付层：leo / arb
+    def _leo_review(self, spec: StageSpec, res: StageResult, ctx: StageContext) -> Any:
+        """⑧/⑩ 交 leo-profile 终审（缺省 DryLeoRunner —— 绝不真起外部 agent）。"""
+        leo = self.leo if self.leo is not None else Leo(ctx.staging_dir)
+        lv = leo.final_review(spec.n, artifact_path=res.artifact)
+        print(f"    ▶ leo-profile 终审 环节 n={spec.n} → verdict={lv.verdict}"
+              f"（runner={type(leo.runner).__name__}，dry={lv.dry}）")
+        return lv
+
+    @staticmethod
+    def _conflicts_from_artifact(spec: StageSpec, res: StageResult) -> List[Any]:
+        """读审核产物 JSON 的 ``must_fix[]`` → conflict 列表（source=本环节号）。"""
+        if not res.artifact:
+            return []
+        p = Path(res.artifact)
+        if not p.exists():
+            return []
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return Arb.conflicts_from_review(obj, source_stage=spec.n)
+
+    def _arbitrate(self, conflicts: List[Any], ctx: StageContext,
+                   ledger: Ledger) -> int:
+        """裁决冲突 → 记 ``EV_REDO`` → 返回「需人」（回环由 rerun 执行，非全量重跑）。"""
+        arb = self.arb if self.arb is not None else Arb(ctx.staging_dir)
+        dec = arb.resolve(conflicts)
+        ledger.append(EV_REDO, n=dec.target, why=dec.reason, chain=dec.chain)
+        print(f"  ⚖ 仲裁（冲突裁决链 + 定向回环）：{dec.reason}")
+        for a in dec.actions:
+            print(f"      - [{a['role']}] {a['id']} → 环节 {a['target']}  （{a['title']}）")
+        print(f"  ⇒ 定向回环到 n={dec.target}"
+              f"（用 rerun --from {dec.target} 执行，非全量重跑；§2.12）")
+        return RC_NEED_HUMAN
