@@ -82,7 +82,21 @@ bin/orch decl stages.yaml
 4. **只新建，不搬迁**：`~/night/orch/` 是新根；旧件原位不动；`_legacy/` 迁移**只写不跑**。
 5. 分层铁律：外层不 import 内核内部模块（只经 `bin/tree` 子进程）；内核不 import 外层；二者共用 `common/`。
 
-## T01 交付范围
+## 进度
 
-本目录当前是 **T01（项目基础设施 + 外层 YAML 真源 + 声明/账本层 + 共享叶子包）** 的产出。
-`orch/cli.py` 的 `run` / `rerun` 为骨架，编排主循环在 T02 接线（orch.orchestrator）。
+- **T01**（已完成）：项目基础设施 + 外层 YAML 真源 + 声明/账本层 + 共享叶子包。
+- **T02**（已完成）：编排器 + 统一执行器接口 + 单节点执行器 + 收口闸 + 断点重跑。
+  `orch/orchestrator.py` / `orch/executor.py` / `orch/node_exec.py` / `orch/gate.py` /
+  `orch/promptasm.py` / `orch/rerun.py`；`bin/orch run|rerun` 已接线。
+  - `form=tree` 的内核（`kernel/bin/tree`）在 **T04** 建；现在 `dispatch('tree')`
+    **明确报错**（`status=abort / exit_class=环境`），**绝不当成功**。
+  - 离线验收演示（桩 LLAAT，不碰真 LLAAT）：`.venv/bin/python3 scripts/demo_t02.py`
+
+## 主要子命令
+
+```bash
+bin/orch run   --req-id <id> [--max-stages N] [--dry-run] [-v]   # 跑编排主循环
+bin/orch rerun --req-id <id> [--from N] [--dry-run] [-v]         # 断点重跑（只重跑未 verified）
+```
+
+退出码：`0` 成功 / `1` 需人 / `2` 用法材料 / `3` 环境 / `4` 未走完。

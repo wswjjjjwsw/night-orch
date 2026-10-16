@@ -1,0 +1,106 @@
+"""tests.test_orchestrator —— 桩 LLAAT 下跑编排：推进 / 中间物 / 冻结交付 / 失败分类。"""
+from __future__ import annotations
+
+import shutil
+import sys
+import unittest
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from orch.decl import Decl  # noqa: E402
+from orch.ledger import Ledger, ST_VERIFIED  # noqa: E402
+from orch.orchestrator import (  # noqa: E402
+    RC_ENV, RC_NEED_HUMAN, RC_OK, RC_WALL, Orchestrator, OrchConfig)
+from tests.stub_llaat import StubLlaat  # noqa: E402
+
+STAGES = ROOT / "stages.yaml"
+
+
+def _cfg(verbose: bool = False, max_rework: int = 2, max_env_retry: int = 2) -> OrchConfig:
+    return OrchConfig(max_rework=max_rework, max_env_retry=max_env_retry, verbose=verbose)
+
+
+class TestStubRun(unittest.TestCase):
+    def setUp(self) -> None:
+        self.req = "t02-" + uuid.uuid4().hex[:8]
+        self.staging = ROOT / "staging" / self.req
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    def test_推到_1到2_verified(self):
+        decl = Decl.load(STAGES)
+        stub = StubLlaat()
+        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        rc = orch.run(self.req, max_stages=4)
+        self.assertEqual(rc, RC_WALL)                 # 停于限值 ⇒ 如实报「未走完」
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        for n in (-1, 0, 1, 2):
+            self.assertEqual(led.status(n), ST_VERIFIED, f"n={n}")
+        self.assertNotEqual(led.status(3), ST_VERIFIED)   # tree 环节未跑
+        for a in ("ENTRY.md", "00-问题界定.md", "01-需求结构化.md", "02-驱动清单.md"):
+            self.assertTrue((self.staging / a).exists(), a)
+        self.assertEqual(len(stub.calls), 4)              # 正好 4 拍
+
+    def test_node_一趟中间物(self):
+        decl = Decl.load(STAGES)
+        stub = StubLlaat()
+        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        orch.run(self.req, max_stages=1)
+        call = stub.calls[0]
+        self.assertIn("L0 · 系统框", call["prompt"])       # 装配含五层
+        self.assertIn("L1 · 环节骨架", call["prompt"])
+        self.assertIn("L4 · 这一拍", call["prompt"])
+        self.assertEqual(call["kind"], "agent")           # 经 LLAAT（agent 一拍）
+        self.assertEqual(call["tags"]["stage"], -1)
+        # 落账 + 产物
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        self.assertEqual(led.status(-1), ST_VERIFIED)
+        self.assertTrue((self.staging / "ENTRY.md").read_text(encoding="utf-8").strip())
+
+    def test_全流程_冻结_交付(self):
+        raw = {"version": 1, "delivery": [9], "stages": [
+            {"n": -1, "name": "入口SOP", "form": "node", "covers": [-1],
+             "prompt": "prompts/-1-entry.md", "artifact": "ENTRY.md",
+             "gate": "entry-check", "l3": []},
+            {"n": 0, "name": "问题界定", "form": "node", "covers": [0],
+             "prompt": "prompts/00-scope.md", "artifact": "00-问题界定.md",
+             "gate": "stage-close", "l3": []},
+            {"n": 9, "name": "压缩交付", "form": "node", "covers": [9],
+             "prompt": "prompts/09-deliver.md", "artifact": "FINAL.md",
+             "gate": "deliver-gate", "l3": []},
+        ]}
+        decl = Decl.from_dict(raw)
+        stub = StubLlaat()
+        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        rc = orch.run(self.req)
+        self.assertEqual(rc, RC_OK)
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        for n in (-1, 0, 9):
+            self.assertEqual(led.status(n), ST_VERIFIED, f"n={n}")
+        self.assertTrue((self.staging / "FINAL.md").exists())
+        self.assertIsNotNone(led.derive()["frozen"])
+
+    def test_内容失败_判断需人(self):
+        decl = Decl.load(STAGES)
+        stub = StubLlaat(responder=lambda tags: "")      # 空正文 ⇒ 闸 rc=1 ⇒ 回退
+        orch = Orchestrator(decl, ROOT, stub, _cfg(max_rework=1))
+        rc = orch.run(self.req, max_stages=1)
+        self.assertEqual(rc, RC_NEED_HUMAN)
+
+    def test_tree环节_环境不可用硬停(self):
+        decl = Decl.load(STAGES)
+        stub = StubLlaat()
+        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        rc = orch.run(self.req, floor=3)                  # 直接从 tree 环节开始
+        self.assertEqual(rc, RC_ENV)
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        self.assertNotEqual(led.status(3), ST_VERIFIED)
+        self.assertEqual(len(stub.calls), 0)              # tree 不经桩客户端
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
