@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -43,6 +44,8 @@ class OrchConfig:
     max_rework: int = 2
     max_env_retry: int = 2
     prompt_budget: int = 4000
+    env_backoff_s: float = 1.0          # 环境类退避重试的基准（§2.9「退避重试」）
+    env_backoff_max_s: float = 30.0     # 退避上限
     verbose: bool = False
 
     @classmethod
@@ -52,11 +55,20 @@ class OrchConfig:
                 return int(os.environ.get(name, default))
             except (TypeError, ValueError):
                 return default
+
+        def _float(name: str, default: float) -> float:
+            try:
+                return float(os.environ.get(name, default))
+            except (TypeError, ValueError):
+                return default
+
         verbose = str(os.environ.get("ORCH_VERBOSE", "")).lower() in ("1", "true", "yes", "on")
         return cls(
             max_rework=_int("ORCH_MAX_REWORK", 2),
             max_env_retry=_int("ORCH_MAX_ENV_RETRY", 2),
             prompt_budget=_int("ORCH_PROMPT_BUDGET", 4000),
+            env_backoff_s=_float("ORCH_ENV_BACKOFF_S", 1.0),
+            env_backoff_max_s=_float("ORCH_ENV_BACKOFF_MAX_S", 30.0),
             verbose=verbose,
         )
 
@@ -167,7 +179,13 @@ class Orchestrator:
                     return StageResult(ST_ABORT, None, EXIT_ENV,
                                        f"环境类重试超上限(max_env_retry={self.config.max_env_retry})：{res.notes}",
                                        res.receipts)
-                print(f"    ↻ 退避重试 N={spec.n}（第 {envs}/{self.config.max_env_retry} 次）：{res.notes}")
+                # §2.9「环境类：退避重试」—— 指数退避（base * 2^(n-1)，封顶）
+                delay = min(self.config.env_backoff_max_s,
+                            self.config.env_backoff_s * (2 ** (envs - 1)))
+                print(f"    ↻ 退避重试 N={spec.n}（第 {envs}/{self.config.max_env_retry} 次，"
+                      f"退避 {delay:g}s）：{res.notes}")
+                if delay > 0:
+                    time.sleep(delay)
                 continue
             # ST_ABORT：硬停，不重试
             ledger.append(EV_STAGE_ABORT, n=spec.n, why=res.notes, exit_class=res.exit_class)
