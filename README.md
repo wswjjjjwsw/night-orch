@@ -27,14 +27,27 @@ orch.cli（Python，单进程）          ← 编排层
 ├── orch/              外层编排 Python 包
 │   ├── decl.py          读 YAML + 校验 + StageSpec + covers
 │   ├── ledger.py        事件溯源账本（append + 派生视图 + 三态读）
-│   └── cli.py           入口（骨架）
-├── common/            共享叶子包（LLAAT 客户端 / pi 日志 / 时钟）
+│   ├── orchestrator.py  薄编排器（算 N + 分派 + 推进 + 冻结/交付尾段）
+│   ├── executor.py      统一接口 StageExecutor + StageResult + dispatch
+│   ├── node_exec.py     form=node 执行器（经 LLAAT 一拍）
+│   ├── tree_exec.py     form=tree 执行器（★ 起 kernel/bin/tree 子进程）
+│   ├── gate.py          收口闸（0 过 / 1 判据不过 / 2 材料错）
+│   ├── promptasm.py     五层装配（L0..L4，默认预算 ≤4000 字）
+│   ├── rerun.py         断点重跑（rerun --from <n>；重跑域覆盖主域 + 交付层）
+│   ├── rescue.py        环节级救火（常开；默认注入真 ClaudeLauncher）
+│   ├── arb.py           冲突裁决链 + 定向回环（arbitration.jsonl）
+│   ├── leo.py           leo-profile 终审（默认注入 LlaatLeoRunner；prompt 改动审核）
+│   └── cli.py           入口 run/rerun（★ 互斥锁 fcntl.flock 在此，不在 shell）
+├── common/            共享叶子包（LLAAT 客户端 / pi 日志 / 时钟 / claude 拉起）
 │   ├── llaat.py         资源层客户端（排队/并发闸/机械判据/依赖/窗口）
 │   ├── pi_log.py        pi 侧日志（每拍耗时/产出/工具调用/失败数）
+│   ├── claude.py        救火「拉 claude + timer」共用封装（默认可注入真/假 launcher）
 │   └── clock.py         时钟（唯一口径：ISO 8601）
+├── kernel/            内层逻辑树内核（role.yaml 唯一真源；被外层以 bin/tree 子进程调起）
 ├── prompts/           外层各环节 prompt 正文（YAML 只引用，不内嵌）
 │   └── knowledge/       l3 知识层
 ├── bin/orch           零逻辑启动器（仅 exec）
+├── nightly-stages.sh  夜间点火壳（零逻辑：仅补 PATH + exec；加锁在 orch/cli.py）
 ├── scripts/           工具脚本（含 _legacy 迁移：只写不跑、默认 dry-run）
 ├── docs/              架构文档 + 类图 + 时序图
 ├── tests/             离线电池（stdlib unittest）
@@ -76,7 +89,9 @@ bin/orch decl stages.yaml
 ## 硬约束（违反即返工）
 
 1. **禁止用 shell 实现代码功能**：条件/循环/函数/状态机/字符串处理/参数解析/调命令并判结果/
-   错误处理与退出码，一律 Python。shell 只允许零逻辑启动器（`bin/orch` 形如 `exec …`）。
+   错误处理与退出码/加锁，一律 Python。shell 只允许零逻辑启动器（`bin/orch`、`kernel/bin/tree`、
+   `nightly-stages.sh` 形如 `exec …`）。★ 进程互斥锁用 stdlib `fcntl.flock`，落在 `orch/cli.py`
+   （macOS 不自带 util-linux 的 `flock` 命令）。
 2. **必须对接 LLAAT**（排队/并发闸/机械判据/依赖/窗口），**不直连 pi**。
 3. **模型只有 bonsai**（`bonsai2-27b-mlx-2bit`）；max_token 32k 安全 / 64k 够呛。
 4. **只新建，不搬迁**：`~/night/orch/` 是新根；旧件原位不动；`_legacy/` 迁移**只写不跑**。
@@ -88,9 +103,12 @@ bin/orch decl stages.yaml
 - **T02**（已完成）：编排器 + 统一执行器接口 + 单节点执行器 + 收口闸 + 断点重跑。
   `orch/orchestrator.py` / `orch/executor.py` / `orch/node_exec.py` / `orch/gate.py` /
   `orch/promptasm.py` / `orch/rerun.py`；`bin/orch run|rerun` 已接线。
-  - `form=tree` 的内核（`kernel/bin/tree`）在 **T04** 建；现在 `dispatch('tree')`
-    **明确报错**（`status=abort / exit_class=环境`），**绝不当成功**。
+  - `form=tree` 的内核（`kernel/bin/tree`）已在 **T04** 接线：`dispatch('tree')` → `TreeExecutor`
+    起内核子进程、读回 `produces` 收口；内核**未就绪（启动器缺失）时仍明确报错、绝不当成功**。
   - 离线验收演示（桩 LLAAT，不碰真 LLAAT）：`.venv/bin/python3 scripts/demo_t02.py`
+- **T03 / T04 / T05**（已完成）：逻辑树内核、内核引擎 + 模型网关(经 LLAAT) + 树级救火、
+  端到端接线 + 点火壳（`nightly-stages.sh`）+ 环节级救火/仲裁/leo-profile 终审 + 离线电池 +
+  真机 smoke + 文档。离线验收：`.venv/bin/python3 scripts/demo_t05.py`。
 
 ## 主要子命令
 

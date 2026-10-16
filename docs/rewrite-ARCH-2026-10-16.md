@@ -98,7 +98,7 @@
 | **外层·账本** | `explore3/lib.py`（185KB / 4504 行，25 子命令） | **重写**（保留判据语义，不照搬实现） | 一个 4504 行巨物承担了 prompt 装配 / 判据 / 矩阵 / 成本 / 账本双读；职责必须拆开 |
 | **外层·队列** | 设计（63 §1）要求的 `stage-queue` / `stage-node` / `nodes[]` | **新实现（经 LLAAT）** | 现状 `lib.py` 无 `stage-queue`；6 份 `ledger.jsonl` **全无 `nodes` 键** |
 | **外层·仲裁** | `arb.sh` + `arb-apply`（60 章 12） | **重写为 Python（本轮实现）** | 冲突裁决链 + 定向回环；Leo：仲裁要做 |
-| **外层·点火** | `nightly-explore.sh` + plist | **重写**（改指新编排器 + flock） | 现状轮循环（`graph.py`）与环节循环无调度器 |
+| **外层·点火** | `nightly-explore.sh` + plist | **重写**（改指新编排器；点火壳零逻辑，加锁在 Python `orch/cli.py` 的 `fcntl.flock`） | 现状轮循环（`graph.py`）与环节循环无调度器 |
 | **外层·交付壳** | `08-review.sh` / `09-deliver.sh` / `10-fidelity.sh` | **复用薄壳 + 接 leo-profile 终审** | 现状存在但**生产链零调用**；Leo：leo-profile 终审要真接上 |
 | **外层·形态分派** | `stages.sh` 的 `stage_form` + `run-stage-tree.sh` | **保留语义，重写实现** | ★ 现状里**唯一照设计落地**的部分（声明驱动 form=node\|tree） |
 | **内层·配置** | `tree/role.yaml`（8.4KB） | **复用**（数据不是逻辑） | 照 76 的角色表；**设计不动** |
@@ -563,7 +563,7 @@ tree-s3/
 | O2 | 环节域 `-1,0-7,8,9,10`（12 个）全声明 | 只声明 `-1,0,1,2,3` + `delivery[8,9,10]`，**4–7 缺** | **没实现** |
 | O3 | 编排器 = **薄壳/薄逻辑**（算 N + 分派 + 写账） | `stages.sh`（20KB shell）**内含业务判断**（retry、墙钟、结清、升级、form 分派） | **实现了但错**（违"shell 只允许零逻辑启动器"） |
 | O4 | 队列模型 `nodes[]` + `stage-queue`(rc 0/1/2/3) + `stage-node` 写入者（63 §1） | `lib.py` **无 `stage-queue`**；6 份 `ledger.jsonl` **全无 `nodes` 键** | **没实现** |
-| O5 | 点火者：`nightly-stages.sh` + plist 改指 + `flock`（63 §2） | 调度指 `nightly-explore.sh` → `graph.py`（**轮**循环，`grep -c stage graph.py` = 0） | **没实现** |
+| O5 | 点火者：`nightly-stages.sh` + plist 改指 + 加锁（63 §2；加锁实现落 Python `orch/cli.py` 的 `fcntl.flock`，因 macOS 无 flock 命令） | 调度指 `nightly-explore.sh` → `graph.py`（**轮**循环，`grep -c stage graph.py` = 0） | **没实现** |
 | O6 | 交付层 ⑧⑨⑩ 由编排器尾段串行起 + **leo-profile 终审** | 生产壳**零调用**（只被 `gate-test.sh` 调） | **没实现**（本轮真接） |
 | O7 | 单拍钟 = 实测 p90（~300–600s），**不是**超时上限 | `ROUND_TIMEOUT_S=1800`（`round.sh`）/ `2400`（`night-round.sh`）= **超时上限当预期** | **实现了但错**（类别错误） |
 | O8 | 冲突裁决链 + 定向回环（60 章 12）：**arb 实现** | `arb.sh` + `arb-apply` 有；**又叠了 `rescue-stage.sh` 救火**（非设计机制） | **部分实现**（v3 归位：arb 保留、救火移入主链常开） |
@@ -621,7 +621,7 @@ tree-s3/
 
 ### T02 · 编排器 + 统一执行器接口 + 单节点执行器 + 收口闸 + 断点重跑
 - **建**：`orch/orchestrator.py`、`orch/executor.py`（`StageResult` + `StageExecutor` 协议 + `dispatch`）、`orch/node_exec.py`（**经 LLAAT** 起模型）、`orch/gate.py`、`orch/promptasm.py`（五层装配，≤4000 字）、`orch/rerun.py`（`rerun --from <n>`）
-- **验收**：桩 LLAAT 下把 `-1..2` 推到 `verified`；`node` 形态一趟跑通（装配→经 LLAAT→筛→判→落账）；收口闸 rc（0/1/2）；`rerun --from <n>` 保留已 verified 产物、只重跑失败环节（**验证"不全量重跑"**）；`dispatch("tree")` 未接内核时返回明确错误（不静默）
+- **验收**：桩 LLAAT 下把 `-1..2` 推到 `verified`；`node` 形态一趟跑通（装配→经 LLAAT→筛→判→落账）；收口闸 rc（0/1/2）；`rerun --from <n>` 保留已 verified 产物、只重跑失败环节（**验证"不全量重跑"**）；`dispatch("tree")` 已接线 `TreeExecutor`（起 `kernel/bin/tree` 子进程、读回 `produces` 收口）；内核未就绪（启动器缺失）时返回明确错误（不静默）
 - **依赖**：T01 · **优先级**：P0
 
 ### T03 · 逻辑树内核（纯逻辑层，★ 设计不动，只翻 Python）
@@ -635,7 +635,7 @@ tree-s3/
 - **依赖**：T02、T03 · **优先级**：P0
 
 ### T05 · 端到端接线 + 点火壳 + 环节级救火/仲裁/leo-profile 终审 + 离线电池 + 真机 smoke + 文档
-- **建**：`bin/orch` 最终接线、`nightly-stages.sh`（~15 行 + `flock`）、`orch/{rescue,arb,leo}.py`、`tests/`（离线电池 + smoke 脚本）、`docs/{rewrite-ARCH,class-diagram,sequence-diagram}`、`AGENTS.md`
+- **建**：`bin/orch` 最终接线、`nightly-stages.sh`（~15 行；**零逻辑：仅补 PATH + exec**，加锁在 Python `orch/cli.py` 的 `fcntl.flock`）、`orch/{rescue,arb,leo}.py`、`tests/`（离线电池 + smoke 脚本）、`docs/{rewrite-ARCH,class-diagram,sequence-diagram}`、`AGENTS.md`
 - **验收**：一条命令真机跑 `-1..3`（**3 是 form=tree**）⇒ `staging/<req>/` 有各环节产物、`07-迭代计划.md` 由内核 `produces` 落成、`ledger.jsonl` 有 `stage_submit`；`rc` 与 `verdict.json` 键齐全；**交付层三壳被尾段串行起且 leo-profile 终审真接**；**环节级救火常开**（判"整树倒下"→拉 claude+timer）；**arb 仲裁链生效**（冲突样例）；`pi-log.jsonl` 齐全
 - **依赖**：T04 · **优先级**：P0
 
@@ -699,7 +699,7 @@ graph LR
 - thinking 一律 low 或 off（本地模板无 medium 分支）。
 - 时间一律 ISO 8601；节点 id 正则 n-<stage>-...；内核节点 id root.c<round>.<n>。
 - 分层铁律：外层不 import 内核内部模块（只经 bin/tree 子进程）；内核不 import 外层；二者共用 common/（叶子包）。
-- shell 只允许零逻辑启动器（bin/orch、kernel/bin/tree、nightly-stages.sh 仅补 PATH + exec + flock）。
+- shell 只允许零逻辑启动器（bin/orch、kernel/bin/tree、nightly-stages.sh 仅补 PATH + exec）；加锁/逻辑一律 Python（如进程互斥用 stdlib fcntl.flock，落在 orch/cli.py）。
 - 绝不落 ~/.pi/agent（pi 自身生产目录）；pi 配置面一律在 <run>/pi-agent/。
 - 关思考是真开关（chat_template_kwargs.enable_thinking 经 thinkingFormat: qwen-chat-template）。
 - 救火/介入常开（主链内、无开关）：判"整树倒下"→ 停住 → 拉 claude（强制 timer ~10min + 注入

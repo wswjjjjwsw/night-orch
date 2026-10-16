@@ -12,12 +12,26 @@
       这正是默认的断点位置，由 ledger.current_stage 给出）。
 
   判定：
-    to_run  = { n ∈ 主推进域 | n >= floor 且 status(n) != verified }
-    skipped = { n ∈ 主推进域 | status(n) == verified }
+    to_run  = { n ∈ 重跑域 | n >= floor 且 status(n) != verified }
+    skipped = { n ∈ 重跑域 | status(n) == verified }
 
   ★ 为什么 skipped 取「全部已 verified」而不是「仅 floor 之前的」：
     铁律针对的是「已完成的别重做」，而 verified 就是「已完成」的定义，与它相对
     floor 的位置无关。floor 之后却已 verified 的环节，本来也该跳过。
+
+  ★ D1 修正（QA 抓到的缺陷）：**重跑域必须覆盖交付层**。
+    「重跑域」= 主推进域 **∪** 交付层（``decl.domain``，即 stages.yaml 里全部环节号）。
+    此前只取 ``decl.main_domain``（排除 8/9/10）——交付层失败时 to_run 恒为空 ⇒
+    ``rerun`` 走到「无未 verified 环节」分支 ⇒ **静默误报 rc=0**，而 FINAL.md 根本没生成。
+    这与「不强收、不装成功」和 Leo 的「必须支持手动重跑最后失败的地方」直接冲突。
+    修正后：交付层（8/9/10）失败也能被 plan 覆盖、被 rerun 恢复。
+
+  ★ D1 修正之二：**「无待跑项」不等于「已收口」**。
+    即便 to_run 为空，也要分两种：
+      (a) 确实已收口（已冻结 **且** 交付产物齐）⇒ rc=0 名正言顺（真 no-op）；
+      (b) 主域已 verified 但**尚未冻结 / 交付产物缺** ⇒ 必须真正走到
+          ``_finalize`` / ``_run_delivery`` 去补齐；补齐后仍缺 ⇒ **如实报失败（非零）**，
+          绝不 rc=0。收口核验见 :func:`_is_complete`。
 """
 from __future__ import annotations
 
@@ -29,7 +43,12 @@ from typing import Any, Dict, List, Optional
 from common.clock import iso_from_epoch
 from orch.decl import Decl
 from orch.ledger import Ledger, ST_VERIFIED
-from orch.orchestrator import RC_OK, RC_USAGE, Orchestrator, OrchConfig
+from orch.orchestrator import (
+    RC_OK, RC_USAGE, RC_WALL, Orchestrator, OrchConfig)
+
+# rerun 的「收口不全」退出码：run 报成功但冻结标记 / 交付产物仍缺。
+# 复用外层语义里最贴切的 4（撞墙/未走完）——「交付层没真的走完」。
+RC_INCOMPLETE = RC_WALL
 
 
 @dataclass
@@ -53,11 +72,20 @@ class RerunPlan:
         return out
 
 
+def _rerun_domain(decl: Decl) -> List[int]:
+    """★ D1：重跑域 = 主推进域 ∪ 交付层（= stages.yaml 全部环节号，升序）。
+
+    交付层（delivery 8/9/10）不在主推进域，但**同样是会失败的环节**；
+    只按 ``decl.main_domain`` 规划会漏掉「交付层失败」⇒ 无待跑项 ⇒ 静默 rc=0。
+    """
+    return list(decl.domain)
+
+
 def plan_rerun(decl: Decl, ledger: Ledger, staging_dir: Any,
                from_n: Optional[int] = None) -> RerunPlan:
     """算「该跑哪些、跳哪些」——**只读**，不改任何状态。"""
     staging = Path(staging_dir)
-    domain = decl.main_domain
+    domain = _rerun_domain(decl)                 # ★ D1：含交付层，不再只取 main_domain
     verified = {n for n in domain if ledger.status(n) == ST_VERIFIED}
 
     if from_n is None:
@@ -81,6 +109,21 @@ def plan_rerun(decl: Decl, ledger: Ledger, staging_dir: Any,
     return RerunPlan(req_id=str(staging.name), floor=floor, to_run=to_run, skipped=skipped)
 
 
+def _is_complete(decl: Decl, ledger: Ledger, staging: Any) -> bool:
+    """★ D1：收口完成判定 = 「已冻结」 **且** 「（无交付层 或 交付产物全部落盘且非空）」。
+
+    这是 rerun 报 rc=0 的**唯一**依据 —— 缺冻结标记 / 缺交付产物一律不算完成。
+    """
+    if ledger.derive().get("frozen") is None:
+        return False
+    for n in decl.delivery:
+        spec = decl.get(n)
+        ap = Path(staging) / spec.artifact
+        if not (ap.exists() and ap.stat().st_size > 0):
+            return False
+    return True
+
+
 def rerun(decl: Decl, root: Any, client: Any, req_id: str,
           from_n: Optional[int] = None, max_stages: Optional[int] = None,
           dry_run: bool = False, config: Optional[OrchConfig] = None) -> int:
@@ -94,13 +137,27 @@ def rerun(decl: Decl, root: Any, client: Any, req_id: str,
     plan = plan_rerun(decl, ledger, staging, from_n)
     for ln in plan.summary_lines():
         print(ln)
-    if not plan.to_run:
-        print("rerun：无未 verified 环节 → 无需重跑（已 verified 的全部原样保留）。")
-        return RC_OK
-    print(f"rerun：将重跑 {plan.to_run}；跳过已 verified "
-          f"{[s['n'] for s in plan.skipped]}（产物保留、不覆盖）。")
     if dry_run:
         print("rerun：--dry-run，不执行。")
         return RC_OK
+
+    # ★ D1：「无待跑项」必须再分「真收口」与「未收口」两态，绝不一律当成功。
+    if not plan.to_run and _is_complete(decl, ledger, staging):
+        print("rerun：无未 verified 环节，且已冻结 + 交付产物齐 → 无需重跑（rc=0）。")
+        return RC_OK
+    if plan.to_run:
+        print(f"rerun：将重跑 {plan.to_run}；跳过已 verified "
+              f"{[s['n'] for s in plan.skipped]}（产物保留、不覆盖）。")
+    else:
+        print("rerun：无未 verified 环节，但**尚未「冻结 + 交付产物齐」**"
+              "→ 走到收口 / 交付尾段去补齐（绝不静默当成功）。")
+
     orch = Orchestrator(decl, root, client, config)
-    return orch.run(req_id, floor=plan.floor, max_stages=max_stages)
+    rc = orch.run(req_id, floor=plan.floor, max_stages=max_stages)
+
+    # ★ D1 收口核验：只有【真的收到了货】才认 rc=0，否则如实报失败（非零），绝不装成功。
+    if rc == RC_OK and not _is_complete(decl, ledger, staging):
+        print("rerun：run 报成功，但冻结标记 / 交付产物仍缺 → 判失败（非零），不装成功。",
+              file=sys.stderr)
+        return RC_INCOMPLETE
+    return rc

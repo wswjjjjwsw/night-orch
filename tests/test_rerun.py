@@ -1,6 +1,7 @@
 """tests.test_rerun —— 断点重跑：只重跑失败环节，已验证产物保留（mtime 不变）。"""
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import unittest
@@ -10,9 +11,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from common.claude import DryLauncher  # noqa: E402
 from orch.decl import Decl  # noqa: E402
 from orch.ledger import Ledger, ST_VERIFIED  # noqa: E402
 from orch.orchestrator import RC_ENV, RC_OK, Orchestrator, OrchConfig  # noqa: E402
+from orch.rescue import StageRescue  # noqa: E402
 from orch.rerun import plan_rerun, rerun  # noqa: E402
 from tests.stub_llaat import StubLlaat  # noqa: E402
 
@@ -28,6 +31,9 @@ RAW = {"version": 1, "delivery": [], "stages": [
      "prompt": "prompts/02-drivers.md", "artifact": "02-驱动清单.md", "gate": "stage-close", "l3": []},
 ]}
 
+# 全链 decl（含交付层 8/9/10 + 中段 tree 环节 3）——D1 复现用
+STAGES = ROOT / "stages.yaml"
+
 
 class TestRerun(unittest.TestCase):
     def setUp(self) -> None:
@@ -41,7 +47,9 @@ class TestRerun(unittest.TestCase):
         decl = Decl.from_dict(RAW)
         # 第一趟：stage 1 故意失败（-1、0 成功，2 未跑）
         stub1 = StubLlaat(fail_stages={1})
-        orch = Orchestrator(decl, ROOT, stub1, OrchConfig(max_env_retry=0, max_rework=0))
+        # ★ D2：env 失败会触发救火 hook ⇒ 显式注入 DryLauncher（绝不真拉 claude）。
+        orch = Orchestrator(decl, ROOT, stub1, OrchConfig(max_env_retry=0, max_rework=0),
+                            rescue=StageRescue(self.staging, launcher=DryLauncher()))
         rc1 = orch.run(self.req)
         self.assertEqual(rc1, RC_ENV)                     # 环境类失败耗尽
         led = Ledger.at(self.staging / "ledger.jsonl")
@@ -95,6 +103,72 @@ class TestRerun(unittest.TestCase):
         # 全 verified ⇒ to_run 空
         led = Ledger.at(self.staging / "ledger.jsonl")
         self.assertEqual(plan_rerun(decl, led, self.staging).to_run, [])
+
+
+class TestRerunDeliveryRecovery(unittest.TestCase):
+    """D1 复现 QA 那条路径：交付层（环节 9）失败 ⇒ rerun 必须能恢复且 rc=0。
+
+    修复前：plan_rerun 只取 decl.main_domain（排除交付层）⇒ 交付层失败时 to_run 恒为空
+    ⇒ rerun 静默返回 rc=0，而 FINAL.md 根本没生成（「不强收、不装成功」被违反）。
+    """
+
+    def setUp(self) -> None:
+        self.req = "d1-" + uuid.uuid4().hex[:8]
+        self.staging = ROOT / "staging" / self.req
+        os.environ["ORCH_TREE_OFFLINE"] = "1"
+
+    def tearDown(self) -> None:
+        os.environ.pop("ORCH_TREE_OFFLINE", None)
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    def _first_run_fail_at_delivery(self, req: str, staging: Path) -> None:
+        """全链跑一趟，但交付环节 9 故意失败（注入 DryLauncher，绝不真拉 claude）。"""
+        decl = Decl.load(STAGES)
+        stub1 = StubLlaat(fail_stages={9})
+        orch1 = Orchestrator(decl, ROOT, stub1, OrchConfig(),
+                             rescue=StageRescue(staging, launcher=DryLauncher()))
+        rc1 = orch1.run(req)
+        self.assertNotEqual(rc1, RC_OK)
+        self.assertFalse((staging / "FINAL.md").exists(),
+                         "第一趟（交付 9 失败）不该有 FINAL.md")
+
+    def test_交付层失败_rerun可恢复_rc0_且FINAL落盘(self):
+        decl = Decl.load(STAGES)
+        self._first_run_fail_at_delivery(self.req, self.staging)
+
+        led = Ledger.at(self.staging / "ledger.jsonl")
+        for n in (-1, 0, 1, 2, 3, 8):                       # 主域 + 交付 8 已 verified
+            self.assertEqual(led.status(n), ST_VERIFIED, f"n={n}")
+        self.assertNotEqual(led.status(9), ST_VERIFIED)
+
+        # 重跑计划：必须覆盖交付层（修复前此处 to_run 恒为空）
+        plan = plan_rerun(decl, led, self.staging)
+        self.assertIn(9, plan.to_run)
+        self.assertIn(10, plan.to_run)
+        self.assertIn(8, [s["n"] for s in plan.skipped])    # 8 已 verified ⇒ 跳过
+
+        # 第二趟：rerun（桩全成功）⇒ FINAL.md 出现、rc=0
+        rc2 = rerun(decl, ROOT, StubLlaat(), self.req, config=OrchConfig())
+        self.assertEqual(rc2, RC_OK, "rerun 必须恢复交付层，不得静默 rc=0")
+        self.assertTrue((self.staging / "FINAL.md").exists(), "rerun 后 FINAL.md 必须出现")
+        self.assertGreater((self.staging / "FINAL.md").stat().st_size, 0)
+        led2 = Ledger.at(self.staging / "ledger.jsonl")
+        for n in (9, 10):
+            self.assertEqual(led2.status(n), ST_VERIFIED, f"n={n}")
+
+    def test_交付层失败_from9_与_from8_都能恢复(self):
+        decl = Decl.load(STAGES)
+        for from_n in (9, 8):
+            req = f"{self.req}-f{from_n}"
+            staging = ROOT / "staging" / req
+            try:
+                self._first_run_fail_at_delivery(req, staging)
+                rc2 = rerun(decl, ROOT, StubLlaat(), req, from_n=from_n, config=OrchConfig())
+                self.assertEqual(rc2, RC_OK, f"--from {from_n} 应能恢复交付层")
+                self.assertTrue((staging / "FINAL.md").exists(),
+                                f"--from {from_n} 后 FINAL.md 缺失")
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
 
 
 if __name__ == "__main__":

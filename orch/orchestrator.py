@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from common.clock import now_iso
-from common.claude import TreeDownSignals
+from common.claude import ClaudeLauncher, TreeDownSignals
 from orch.arb import Arb
 from orch.decl import Decl, StageSpec
 from orch.executor import (
@@ -33,7 +33,7 @@ from orch.ledger import (
     EV_DELIVERY_SUBMIT, EV_DELIVERY_VERIFIED, EV_FREEZE, EV_REDO, EV_RESCUE,
     EV_STAGE_ABORT, EV_STAGE_ENV, EV_STAGE_REWORK, EV_STAGE_SUBMIT,
     EV_STAGE_VERIFIED, ST_VERIFIED, Ledger)
-from orch.leo import DELIVER_REVIEW_STAGES, Leo
+from orch.leo import DELIVER_REVIEW_STAGES, Leo, LlaatLeoRunner, collect_prompt_inputs
 from orch.rescue import StageRescue
 
 RC_OK = 0
@@ -89,19 +89,46 @@ class Orchestrator:
         self.client = client
         self.config = config or OrchConfig.from_env()
         # 环节级救火 / 仲裁 / leo-profile 终审（§2.10 / §2.11 / §2.14）。
-        # 可在构造时注入（测试用桩）；缺省在 run() 里按 staging 目录惰性建（默认「安全 dry」）。
+        # 可在构造时注入（测试用桩）；缺省在 run() 里按 staging 目录惰性建（见 _ensure_helpers）。
         self.leo = leo
         self.rescue = rescue
         self.arb = arb
 
     def _ensure_helpers(self, staging_dir: Path) -> None:
-        """按 staging 目录惰性建三个协作件（缺省全部「安全 dry」：不起任何进程）。"""
+        """按 staging 目录惰性建三个协作件。
+
+        ★ D2 / D3：**生产默认装配走真路径**（Leo 要的「真接」）：
+          * rescue 默认注入真 :class:`~common.claude.ClaudeLauncher`（读 ``ORCH_CLAUDE_CMD``，
+            缺省 ``claude``）—— 判「整树倒下」时真拉 claude；
+          * leo 默认注入 :class:`~orch.leo.LlaatLeoRunner`（**经 LLAAT**，不直连 pi）；
+          * arb 无外部依赖，直接构造。
+        离线电池 / 单测须**显式注入桩**（DryLauncher / 假 claude / 桩 runner）覆盖默认，
+        以保证「绝不真拉 claude / 绝不真起 leo-profile」。
+        """
         if self.rescue is None:
-            self.rescue = StageRescue(staging_dir)
+            self.rescue = StageRescue(staging_dir, launcher=ClaudeLauncher())
         if self.arb is None:
             self.arb = Arb(staging_dir)
         if self.leo is None:
-            self.leo = Leo(staging_dir)
+            self.leo = Leo(staging_dir, runner=LlaatLeoRunner(self.client))
+
+    def _guard_prompt_changes(self, staging_dir: Path) -> None:
+        """★ D3 真实调用点：prompt / 装配输入有改动 ⇒ 真调 leo-profile 审并记账。
+
+        比对「本条 decl 会用到的 prompts/** 与装配输入」相对上一轮基线；有改动即调
+        :meth:`orch.leo.Leo.review_prompt_change`（记账落 ``leo.jsonl``）。旁路失败不拖垮主链。
+        """
+        if self.leo is None:
+            return
+        try:
+            inputs = collect_prompt_inputs(self.decl, self.root)
+            v = self.leo.guard_prompt_changes(inputs)
+        except Exception as exc:  # noqa: BLE001 — 终审旁路不拖垮主链
+            print(f"  ⚠ prompt 改动审核失败（不阻断主链）：{exc}")
+            return
+        if v is not None:
+            print(f"  ⚖ prompt 改动 → leo-profile 终审：verdict={v.verdict}"
+                  f"（kind=prompt_change，runner={type(self.leo.runner).__name__}）")
 
     # ---------------------------------------------------------------- 上下文
     def stage_context(self, req_id: str, staging_dir: Path, **kw: Any) -> StageContext:
@@ -126,6 +153,9 @@ class Orchestrator:
         ledger = Ledger.at(staging / "ledger.jsonl")
         ctx = self.stage_context(req_id, staging)
         self._ensure_helpers(staging)
+        if not dry_run:
+            # ★ D3 真实调用点：凡 prompts/** 或提示装配输入被改动 ⇒ 真调 leo-profile 审并记账。
+            self._guard_prompt_changes(staging)
 
         full = self.decl.main_domain
         domain = [n for n in full if (floor is None or n >= floor)]
@@ -234,11 +264,13 @@ class Orchestrator:
 
         判「整树倒下」⇒ **停住** ⇒ 拉 claude（强制 timer + 注入 prompt
         「不要质疑模型能力，从工程学上解决」）。判定与拉起共用 ``common.claude``；
-        缺省 :class:`orch.rescue.StageRescue` 用 **DryLauncher**（绝不真拉 claude）。
+        ★ D2：生产装配由 :meth:`_ensure_helpers` 默认注入真 :class:`ClaudeLauncher`（真拉 claude）；
+        离线电池 / 单测须注入 DryLauncher / 假 claude 桩（绝不真拉）。
         """
         signals = TreeDownSignals(env_exhausted=True, root_blocked=True,
                                   detail=str(res.notes)[:200])
-        rs = self.rescue if self.rescue is not None else StageRescue(ctx.staging_dir)
+        rs = (self.rescue if self.rescue is not None
+              else StageRescue(ctx.staging_dir, launcher=ClaudeLauncher()))
         outcome = rs.on_tree_down(spec, res, signals=signals, cwd=str(ctx.staging_dir))
         ledger.append(EV_RESCUE, n=spec.n, why=outcome.why, stopped=outcome.stopped,
                       launched=outcome.launched, timed_out=outcome.timed_out,
@@ -279,6 +311,11 @@ class Orchestrator:
         conflicts: List[Any] = []
         for n in self.decl.delivery:
             spec = self.decl.get(n)
+            # ★ D1：铁律「已 verified 的决不重跑、决不覆盖产物」对交付层同样成立。
+            #   交付层失败后 rerun 时，前面已 verified 的交付环节必须跳过（否则会覆盖其产物）。
+            if ledger.status(n) == ST_VERIFIED:
+                print(f"  ⏭ 交付 N={n}｜{spec.name} 已 verified → 跳过（产物保留、不覆盖）")
+                continue
             print(f"  ▶ 交付 N={n}｜{spec.name}（产物 {spec.artifact}，收口闸 {spec.gate}）")
             res = self._execute_stage(spec, ctx, ledger,
                                       submit_ev=EV_DELIVERY_SUBMIT,

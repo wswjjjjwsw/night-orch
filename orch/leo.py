@@ -12,15 +12,26 @@
 
 * 默认 runner = :class:`DryLeoRunner`：只记录「该调 leo-profile 了」，**不起任何进程**；
   离线电池 / 单测一律用**桩 runner** 验证「确实被调起 + 注入内容正确」；
+* **生产装配**（``orch.orchestrator`` 的 ``_ensure_helpers``）**默认注入** :class:`LlaatLeoRunner`
+  （经 LLAAT，不直连 pi）—— 这是「生产默认真接」的落点；
 * **真 profile 的搬运 / 真起 pi 走 deepseek 属运维**（由 team-lead 安排），本模块只把
   调用点与注入内容做对、可被打桩；
 * 真路径 :class:`LlaatLeoRunner` **经 LLAAT 提交**（不直连 pi）。
+
+★ D3 修正（QA 抓到的缺陷）：
+  ① runner 已**可注入**；``orchestrator`` 装配 §2.14 时**默认注入** :class:`LlaatLeoRunner`
+     （经 LLAAT）——生产不再恒为 dry；
+  ② ``review_prompt_change`` 已**接到真实调用点**：:meth:`Leo.guard_prompt_changes` 比对
+     「prompts/** 与装配输入」相对基线的 sha / 正文，凡有改动 ⇒ 真调 ``review_prompt_change``
+     并落 ``leo.jsonl``（由 ``orchestrator.run`` 在起主链前调起）。
 
 类图（§2.15）：``Leo.final_review(stage) -> Verdict`` / ``Leo.review_prompt_change(diff) -> Verdict``。
 """
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +40,11 @@ from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from common.clock import now_iso
 
 __all__ = ["LeoVerdict", "LeoRunner", "DryLeoRunner", "LlaatLeoRunner", "Leo",
+           "collect_prompt_inputs", "PROMPT_MANIFEST_NAME",
            "DELIVER_REVIEW_STAGES", "INJECT_HEAD"]
+
+# prompt 改动基线文件名（相对 staging/<req>/）；由 guard_prompt_changes 读写
+PROMPT_MANIFEST_NAME = ".prompt-manifest.json"
 
 # leo-profile 是交付层 ⑧⑩ 的判者（§2.14）
 DELIVER_REVIEW_STAGES = (8, 10)
@@ -77,6 +92,10 @@ class DryLeoRunner:
         return json.dumps({"verdict": self.verdict, "dry_run": True, "must_fix": []},
                           ensure_ascii=False)
 
+    def describe(self) -> Dict[str, Any]:
+        """人读：本 runner 是否真起外部 agent（供自证生产默认非 dry）。"""
+        return {"runner": "dry", "dry": True, "verdict": self.verdict}
+
 
 class LlaatLeoRunner:
     """真路径（经 LLAAT 提交，不直连 pi）：leo-profile 以外部 agent 身份跑。"""
@@ -93,6 +112,11 @@ class LlaatLeoRunner:
         task = self.client.wait(tid)
         return str(task.get("text") or "")
 
+    def describe(self) -> Dict[str, Any]:
+        """人读：本 runner 走 LLAAT（真提交、非 dry）。"""
+        return {"runner": "llaat", "dry": False, "src": self.src,
+                "agent": self.agent, "client": type(self.client).__name__}
+
 
 class Leo:
     """leo-profile 终审门面（调用 / 收口 / 记账）。"""
@@ -102,6 +126,17 @@ class Leo:
         self.staging_dir = None if staging_dir is None else Path(staging_dir)
         self.log_name = log_name
         self.runner = runner if runner is not None else DryLeoRunner()
+
+    def describe(self) -> Dict[str, Any]:
+        """人读：本终审门面装配了什么 runner（供自证「生产默认 llaat、非 dry」）。"""
+        d: Dict[str, Any] = {
+            "module": type(self).__name__,
+            "staging_dir": None if self.staging_dir is None else str(self.staging_dir)}
+        try:
+            d["runner"] = self.runner.describe()
+        except Exception:  # noqa: BLE001
+            d["runner"] = {"runner": type(self.runner).__name__, "dry": None}
+        return d
 
     # ── ① 交付层 ⑧⑩ 的判者 ─────────────────────────────────────────────
     def final_review(self, stage: Any, *, artifact_path: Any = None,
@@ -125,6 +160,83 @@ class Leo:
         raw = self.runner.run(line, kind="prompt_change", stage=None)
         v = self._collect(raw, kind="prompt_change", stage=None)
         self._log(v, extra={"inject_chars": len(line)})
+        return v
+
+    # ── ②′ prompt 改动的「真实调用点」──────────────────────────────────
+    def guard_prompt_changes(self, inputs: Any, *,
+                             manifest_path: Any = None,
+                             root: Any = None) -> Optional[LeoVerdict]:
+        """★ D3：把「prompts/** 与装配输入被改动」这条路径**真的接到** leo-profile。
+
+        做法：拿本次 :class:`~orch.decl.Decl` 会用到的全部 prompt / 装配输入文件
+        （L1 骨架、L3 知识层、L2/L4 模板）算 sha + 存正文，与本 req 上一轮留的
+        **基线**（``staging/<req>/.prompt-manifest.json``）比对：
+
+          * 无既有基线（首轮）⇒ 只记基线，不审（没有「改动」可言）；
+          * 有改动（改动 / 新增 / 删除）⇒ 真调 :meth:`review_prompt_change` 并记账；
+          * 无改动 ⇒ 返回 ``None``。
+
+        Args:
+            inputs: 待审的输入文件路径序列（绝对路径；由
+                :func:`collect_prompt_inputs` 从 Decl 生成）。
+            manifest_path: 基线文件路径；缺省 ``staging_dir/.prompt-manifest.json``。
+            root: 仅用于记账标注（可选）。
+
+        Returns:
+            有改动 ⇒ :class:`LeoVerdict`（``kind="prompt_change"``）；无改动 ⇒ ``None``。
+        """
+        paths = [Path(p) for p in (inputs or [])]
+        if manifest_path is not None:
+            mp: Optional[Path] = Path(manifest_path)
+        elif self.staging_dir is not None:
+            mp = self.staging_dir / PROMPT_MANIFEST_NAME
+        else:
+            mp = None
+
+        prev: Dict[str, Dict[str, str]] = {}
+        if mp is not None and mp.exists():
+            try:
+                prev = dict(json.loads(mp.read_text(encoding="utf-8")).get("files") or {})
+            except (OSError, json.JSONDecodeError):
+                prev = {}
+        first_time = not prev
+
+        cur: Dict[str, Dict[str, str]] = {}
+        changed: List[str] = []
+        for p in paths:
+            try:
+                text = p.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            key = str(p)
+            h = _sha(text)
+            cur[key] = {"sha": h, "text": text}
+            if first_time:
+                continue
+            old = prev.get(key)
+            if old is None:
+                changed.append(key)                      # 新增输入 ⇒ 也是改动
+            elif old.get("sha") != h:
+                changed.append(key)                      # 修改
+        for key in prev:                                 # 删除的输入 ⇒ 也是改动
+            if key not in cur:
+                changed.append(key)
+
+        # 先把新基线落盘，再决定审不审（基线更新与是否审无关）
+        if mp is not None:
+            try:
+                mp.parent.mkdir(parents=True, exist_ok=True)
+                mp.write_text(json.dumps({"files": cur, "root": str(root) if root else None},
+                                         ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+
+        if not changed:
+            return None
+        diff = _prompt_diff(changed, prev, cur)
+        v = self.review_prompt_change(diff, paths=changed)   # ← 真调 leo-profile（记账在其内）
+        self._log(v, extra={"event": "prompt_change_detected", "inject_chars": len(diff),
+                            "changed": changed})
         return v
 
     # ── 注入内容拼装（可被打桩逐字验证）────────────────────────────────
@@ -226,3 +338,46 @@ def _parse_json(raw: str) -> Any:
         except json.JSONDecodeError:
             continue
     return None
+
+
+def collect_prompt_inputs(decl: Any, root: Any) -> List[Path]:
+    """★ D3：本条 decl 会用到的全部 prompt / 装配输入文件（绝对路径、升序、去重）。
+
+    覆盖「prompts/** 与提示装配输入」：
+      * 每个环节的 L1 骨架（``spec.prompt``）；
+      * L3 知识层（``spec.l3`` → ``prompts/knowledge/*``）；
+      * 全局 L2 / L4 模板（``prompts/l2-artifacts.md``、``prompts/l4-task.md``）。
+    """
+    base = Path(root)
+    rels = set()
+    for s in getattr(decl, "stages", []) or []:
+        if getattr(s, "prompt", ""):
+            rels.add(str(s.prompt))
+        for k in (getattr(s, "l3", None) or []):
+            rels.add(f"prompts/knowledge/{k}")
+    rels.add("prompts/l2-artifacts.md")
+    rels.add("prompts/l4-task.md")
+    return [base / rel for rel in sorted(rels)]
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _prompt_diff(changed: List[str], prev: Dict[str, Dict[str, str]],
+                 cur: Dict[str, Dict[str, str]]) -> str:
+    """把「改动的 prompt 输入」拼成可交 leo-profile 审的统一 diff 文本。"""
+    out: List[str] = []
+    for key in sorted(changed):
+        old = (prev.get(key) or {}).get("text", "")
+        new = (cur.get(key) or {}).get("text", "")
+        if key not in prev:
+            out.append(f"=== 新增 prompt 输入：{key} ===")
+        elif key not in cur:
+            out.append(f"=== 删除 prompt 输入：{key} ===")
+        else:
+            out.append(f"=== 修改 prompt 输入：{key} ===")
+        out.extend(difflib.unified_diff(old.splitlines(), new.splitlines(),
+                                        fromfile=key + "（旧）", tofile=key + "（新）",
+                                        lineterm=""))
+    return "\n".join(out) or "（无文本差异）"

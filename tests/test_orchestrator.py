@@ -11,10 +11,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from common.claude import DryLauncher  # noqa: E402
 from orch.decl import Decl  # noqa: E402
 from orch.ledger import Ledger, ST_VERIFIED  # noqa: E402
 from orch.orchestrator import (  # noqa: E402
     RC_ENV, RC_NEED_HUMAN, RC_OK, RC_WALL, Orchestrator, OrchConfig)
+from orch.rescue import StageRescue  # noqa: E402
 from tests.stub_llaat import StubLlaat  # noqa: E402
 
 STAGES = ROOT / "stages.yaml"
@@ -108,9 +110,11 @@ class TestStubRun(unittest.TestCase):
 
     def test_tree环节_环境不可用硬停(self):
         # ★ T04 已接线 tree 执行器；此处用「执行体缺失」构造环境不可用 ⇒ 硬停 RC_ENV。
+        # ★ D2：env 失败会触发救火 hook ⇒ 注入 DryLauncher（绝不真拉 claude）。
         decl = _tree_decl("kernel/bin/__missing__")
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        orch = Orchestrator(decl, ROOT, stub, _cfg(),
+                            rescue=StageRescue(self.staging, launcher=DryLauncher()))
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_ENV)
         led = Ledger.at(self.staging / "ledger.jsonl")

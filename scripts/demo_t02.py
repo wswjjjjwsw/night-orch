@@ -13,11 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from common.claude import DryLauncher                        # noqa: E402
 from orch.decl import Decl                                    # noqa: E402
 from orch.executor import StageContext, dispatch               # noqa: E402
 from orch.gate import Gate                                    # noqa: E402
 from orch.ledger import Ledger, ST_VERIFIED                   # noqa: E402
 from orch.orchestrator import OrchConfig, Orchestrator        # noqa: E402
+from orch.rescue import StageRescue                           # noqa: E402
 from orch.rerun import rerun                                  # noqa: E402
 from tests.stub_llaat import StubLlaat                        # noqa: E402
 
@@ -97,7 +99,10 @@ def a4_rerun() -> None:
     decl = Decl.from_dict(RAW)
     # 第一趟：stage 1 故意失败
     stub1 = StubLlaat(fail_stages={1})
-    rc1 = Orchestrator(decl, ROOT, stub1, OrchConfig(max_env_retry=0)).run(req)
+    # ★ D2：env 失败会触发救火 hook ⇒ 注入 DryLauncher（离线演示绝不真拉 claude）。
+    rescue = StageRescue(ROOT / "staging" / req, launcher=DryLauncher())
+    rc1 = Orchestrator(decl, ROOT, stub1, OrchConfig(max_env_retry=0),
+                       rescue=rescue).run(req)
     led = Ledger.at(ROOT / "staging" / req / "ledger.jsonl")
     print(f"第一趟（stage 1 故意失败）rc={rc1}（3=环境不可用）")
     for n in (-1, 0, 1, 2):

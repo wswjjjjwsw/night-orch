@@ -168,8 +168,13 @@ class ClaudeLauncher:
         self.env = dict(env or {})
 
     def describe(self) -> Dict[str, Any]:
-        """人读：本启动器实际会起什么命令（供自证「可打桩」）。"""
-        return {"cmd": list(self.cmd), "interval_s": self.interval_s,
+        """人读：本启动器实际会起什么命令（供自证「可打桩」）。
+
+        ★ ``dry=False``：本类是**真**拉起器（与 :class:`DryLauncher` 的 ``dry=True``
+        互为对照）。生产装配（``orch.orchestrator``）默认注入本类 ⇒ 真判「整树倒下」时
+        会**真拉 claude**；离线电池 / 单测则注入 :class:`DryLauncher` 或假 claude 桩。
+        """
+        return {"cmd": list(self.cmd), "dry": False, "interval_s": self.interval_s,
                 "timeout_s": self.timeout_s, "cwd": self.cwd,
                 "inject_prompt": INJECT_PROMPT}
 

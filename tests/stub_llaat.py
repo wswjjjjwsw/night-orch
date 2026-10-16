@@ -6,11 +6,18 @@
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Callable, Dict, List, Optional
 
 
 def default_body(tags: Dict[str, Any]) -> str:
-    """按产物名造一段「非空」正文；JSON 产物给合法 JSON（含 verdict=通过）。"""
+    """按产物名造一段「非空」正文；JSON 产物给合法 JSON（含 verdict=通过）。
+
+    ★ D3：leo-profile 的调用（tags 带 ``kind=final_review|prompt_change``）也回合法 JSON
+    verdict，保证「生产默认注入 LlaatLeoRunner」的离线电池照样能收口（不误判「形状不合」）。
+    """
+    if str(tags.get("kind") or "") in ("final_review", "prompt_change"):
+        return json.dumps({"verdict": "通过", "must_fix": []}, ensure_ascii=False)
     art = str(tags.get("artifact") or "artifact.md")
     if art.endswith(".json"):
         return '```json\n{"verdict": "通过", "must_fix": [], "ledger": []}\n```'

@@ -13,8 +13,10 @@ sys.path.insert(0, str(ROOT))
 
 from common.claude import (  # noqa: E402
     INJECT_PROMPT, ClaudeLauncher, DryLauncher, TreeDownSignals)
-from orch.decl import StageSpec  # noqa: E402
+from orch.decl import Decl, StageSpec  # noqa: E402
+from orch.orchestrator import Orchestrator, OrchConfig  # noqa: E402
 from orch.rescue import StageRescue  # noqa: E402
+from tests.stub_llaat import StubLlaat  # noqa: E402
 
 
 def _fake_claude(dirpath: Path) -> Path:
@@ -87,6 +89,38 @@ class TestStageRescue(unittest.TestCase):
         d = StageRescue(self.d).describe()
         self.assertEqual(d["inject_prompt"], INJECT_PROMPT)
         self.assertTrue(d["launcher"]["dry"])
+
+    def test_真launcher_describe_非dry(self):
+        # ★ D2：真 ClaudeLauncher 的 describe() 明确 dry=False（与 DryLauncher 互为对照）。
+        d = ClaudeLauncher().describe()
+        self.assertFalse(d["dry"])
+        self.assertTrue(d["cmd"])                        # 真会起一条命令（缺省 claude）
+        self.assertIn(INJECT_PROMPT, d["inject_prompt"])
+
+
+class TestRescueProdWiring(unittest.TestCase):
+    """★ D2：orchestrator 装配 helper 时【默认注入真 ClaudeLauncher】（非 dry）。"""
+
+    def setUp(self):
+        self.req = "prodwire-" + __import__("uuid").uuid4().hex[:8]
+        self.staging = ROOT / "staging" / self.req
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    def test_装配默认_真launcher(self):
+        decl = Decl.from_dict({"version": 1, "delivery": [], "stages": [
+            {"n": 0, "name": "x", "form": "node", "covers": [0],
+             "prompt": "prompts/00-scope.md", "artifact": "a.md",
+             "gate": "stage-close", "l3": []}]})
+        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig())   # 不注入 rescue
+        self.staging.mkdir(parents=True, exist_ok=True)
+        orch._ensure_helpers(self.staging)
+        desc = orch.rescue.describe()
+        self.assertIsInstance(orch.rescue.launcher, ClaudeLauncher)  # 真 launcher
+        self.assertFalse(desc["launcher"].get("dry"))                # 非 dry
+        self.assertTrue(desc["launcher"]["cmd"])
 
 
 if __name__ == "__main__":

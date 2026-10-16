@@ -7,8 +7,16 @@ prompt「不要质疑模型能力，从工程学上解决」）⇒ 介入产出�
 * 本模块是**环节级**那一份（树级在 :mod:`kernel.rescue`），两层共用同一 common 封装；
 * 落盘 ``staging/<req>/rescue.jsonl``：何时停住 / 拉了谁 / timer 心跳。
 
-★ 安全：默认 **DryLauncher**（只记录、不起任何进程）；离线电池 / 单测一律用**假 claude 桩**，
-**绝不真拉 claude、不耗用户额度**。
+★ 安全（★ D2 修正）：
+  launcher **可注入**。分两层：
+
+  * **直接构造** :class:`StageRescue` 时缺省 :class:`~common.claude.DryLauncher`（只记录、
+    不起任何进程）—— 这是「安全默认」，也是单测直接构造时的行为；
+  * **生产装配**（``orch.orchestrator._ensure_helpers``）**默认注入真**
+    :class:`~common.claude.ClaudeLauncher`（读 ``ORCH_CLAUDE_CMD``，缺省 ``claude``）
+    —— 这才是 Leo 要的「判「整树倒下」⇒ 真拉 claude」；
+  * 离线电池 / 单测一律用**假 claude 桩 / DryLauncher**，
+    **绝不真拉 claude、不耗用户额度**。
 
 类图（§2.15）：``RescueO.on_tree_down(spec, err)`` —— 环节级救火常开、主链、无开关。
 """
@@ -53,7 +61,8 @@ class StageRescue:
 
     Args:
         staging_dir: 落账目录（``staging/<req>/``）；None 则不落盘（纯判定）。
-        launcher: 拉起器；缺省 **DryLauncher**（绝不真拉 claude）。
+        launcher: 拉起器；**直接构造时**缺省 **DryLauncher**（绝不真拉 claude）。
+            生产装配由 ``orch.orchestrator`` 注入真 :class:`~common.claude.ClaudeLauncher`。
         inject: 注入 prompt（默认逐字照 §2.10）。
         log_name: 落账文件名（默认 ``rescue.jsonl``）。
     """
@@ -64,7 +73,7 @@ class StageRescue:
         self.staging_dir = None if staging_dir is None else Path(staging_dir)
         self.inject = inject
         self.log_name = log_name
-        # ★ 未显式打桩 ⇒ DryLauncher（绝不真拉 claude）
+        # ★ D2：launcher 可注入。直接构造缺省 Dry（安全）；生产由 orchestrator 注入真 launcher。
         self.launcher = launcher if launcher is not None else DryLauncher()
 
     # ── 共用判定（委托 common.claude）────────────────────────────────────

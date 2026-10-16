@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from orch.decl import Decl  # noqa: E402
 from orch.leo import (  # noqa: E402
-    DELIVER_REVIEW_STAGES, DryLeoRunner, Leo)
+    DELIVER_REVIEW_STAGES, DryLeoRunner, Leo, collect_prompt_inputs)
 from orch.orchestrator import RC_OK, Orchestrator, OrchConfig  # noqa: E402
 from tests.stub_llaat import StubLlaat  # noqa: E402
 
@@ -91,6 +91,21 @@ class TestLeoUnit(unittest.TestCase):
         self.assertEqual(v.verdict, "需修改")
         self.assertEqual(v.must_fix[0]["id"], "L-shape")
 
+    def test_prompt改动审核_基线比对(self):
+        """guard_prompt_changes：首轮记基线不审；改动后真调 review_prompt_change 并记账。"""
+        pf = self.d / "00-scope.md"
+        pf.write_text("v1 正文", encoding="utf-8")
+        stub = StubLeoRunner()
+        leo = Leo(self.d, runner=stub)
+        self.assertIsNone(leo.guard_prompt_changes([pf]))       # 首轮：无既有基线 ⇒ 不审
+        self.assertEqual([c for c in stub.calls if c["kind"] == "prompt_change"], [])
+        pf.write_text("v2 改过的正文", encoding="utf-8")
+        v = leo.guard_prompt_changes([pf])                      # 有改动 ⇒ 真审
+        self.assertIsNotNone(v)
+        self.assertEqual(v.kind, "prompt_change")
+        self.assertEqual(stub.calls[-1]["kind"], "prompt_change")
+        self.assertTrue(any(r.get("kind") == "prompt_change" for r in leo.read_log()))
+
 
 class TestLeoWiredInOrchestrator(unittest.TestCase):
     """★ A4·接到调用点：离线全链里交付层 ⑧/⑩ 确实被 leo-profile 调起。"""
@@ -117,6 +132,62 @@ class TestLeoWiredInOrchestrator(unittest.TestCase):
         self.assertIn(10, stages_called)
         self.assertEqual(set(DELIVER_REVIEW_STAGES) & set(stages_called),
                          {8, 10})
+
+
+class TestLeoProdWiring(unittest.TestCase):
+    """D3: 生产装配默认注入 LlaatLeoRunner(非 dry); review_prompt_change 有真实调用点。"""
+
+    def setUp(self) -> None:
+        self.req = "leowire-" + uuid.uuid4().hex[:8]
+        self.staging = ROOT / "staging" / self.req
+
+    def tearDown(self):
+        os.environ.pop("ORCH_TREE_OFFLINE", None)
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    def _one_stage_decl(self) -> Decl:
+        return Decl.from_dict({"version": 1, "delivery": [], "stages": [
+            {"n": 0, "name": "x", "form": "node", "covers": [0],
+             "prompt": "prompts/00-scope.md", "artifact": "a.md",
+             "gate": "stage-close", "l3": []}]})
+
+    def test_装配默认_llaat_非dry(self):
+        decl = self._one_stage_decl()
+        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig())   # 不注入 leo
+        self.staging.mkdir(parents=True, exist_ok=True)
+        orch._ensure_helpers(self.staging)
+        d = orch.leo.describe()
+        self.assertEqual(d["runner"]["runner"], "llaat")             # 生产默认: llaat
+        self.assertFalse(d["runner"]["dry"])                         # 非 dry
+        self.assertEqual(d["runner"]["agent"], "leo-profile")
+
+    def test_prompt改动_由编排器真实调起(self):
+        decl = Decl.load(STAGES)                                     # 全链(prompt 输入齐全)
+        stub_leo = StubLeoRunner()
+        leo = Leo(self.staging, runner=stub_leo)
+        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
+        self.staging.mkdir(parents=True, exist_ok=True)
+        orch._ensure_helpers(self.staging)
+        # 预置旧基线: 把全部输入的 sha 写成错的, 下次即判有改动
+        inputs = collect_prompt_inputs(decl, ROOT)
+        manifest = {str(p): {"sha": "deadbeef", "text": "old"} for p in inputs}
+        (self.staging / ".prompt-manifest.json").write_text(
+            json.dumps({"files": manifest}, ensure_ascii=False), encoding="utf-8")
+        orch._guard_prompt_changes(self.staging)                     # 真实调用点
+        self.assertIn("prompt_change", [c["kind"] for c in stub_leo.calls])
+        self.assertTrue(any(r.get("kind") == "prompt_change" for r in leo.read_log()))
+
+    def test_无改动_不审(self):
+        decl = Decl.load(STAGES)
+        stub_leo = StubLeoRunner()
+        leo = Leo(self.staging, runner=stub_leo)
+        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
+        self.staging.mkdir(parents=True, exist_ok=True)
+        orch._ensure_helpers(self.staging)
+        orch._guard_prompt_changes(self.staging)                      # 首轮: 记基线, 不审
+        self.assertEqual(stub_leo.calls, [])
+        orch._guard_prompt_changes(self.staging)                      # 无改动: 仍不审
+        self.assertEqual([c for c in stub_leo.calls if c["kind"] == "prompt_change"], [])
 
 
 if __name__ == "__main__":
