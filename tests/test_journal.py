@@ -113,7 +113,9 @@ class TestJournal(unittest.TestCase):
             "Path(sys.argv[1], 'ready').write_text('1')\n"
             "time.sleep(30)\n" % str(ROOT))
         self.dir.mkdir(parents=True, exist_ok=True)
-        p = subprocess.Popen([_sys.executable, "-c", code, str(self.dir)])
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        p = subprocess.Popen([_sys.executable, "-c", code, str(self.dir)], env=env)
         try:
             for _ in range(200):
                 if (self.dir / "ready").exists():

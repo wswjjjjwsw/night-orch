@@ -39,7 +39,7 @@ class TestLlaatReadOnly(unittest.TestCase):
 
     def test_read_only_不直连pi(self):
         # 客户端模块里不应出现起 pi 进程的痕迹（这正是「不直连 pi」的机械可核点）
-        src = (ROOT / "common" / "llaat.py").read_text(encoding="utf-8")
+        src = (ROOT / "src" / "design_system" / "infrastructure" / "execution" / "llaat.py").read_text(encoding="utf-8")
         self.assertNotIn("subprocess", src)
         self.assertNotIn("pi-coding-agent", src)
 
