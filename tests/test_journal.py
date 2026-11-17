@@ -9,8 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.journal import (  # noqa: E402
+from design_system.infrastructure.journal.run_journal import (  # noqa: E402
     Journal, JournalError, JournalLockBusy, fold_state)
 
 
@@ -106,7 +107,7 @@ class TestJournal(unittest.TestCase):
             "import sys, time\n"
             "from pathlib import Path\n"
             "sys.path.insert(0, %r)\n"
-            "from orch.journal import Journal\n"
+            "from design_system.infrastructure.journal.run_journal import Journal\n"
             "j = Journal.writer(Path(sys.argv[1]), 'r')\n"
             "j.append('ActionPlanned', key='k', step=1, reserved_calls=1)\n"
             "Path(sys.argv[1], 'ready').write_text('1')\n"

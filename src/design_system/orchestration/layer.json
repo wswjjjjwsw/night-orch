@@ -1,0 +1,23 @@
+{
+  "layer": "L4",
+  "name": "orchestration",
+  "owns": [
+    "设计流程与阶段推进",
+    "node/tree 阶段执行器与收口",
+    "交付层与局部返工",
+    "阶段级救火"
+  ],
+  "exports": [
+    "design_system.orchestration.stages.*",
+    "design_system.orchestration.repair.*",
+    "design_system.orchestration.delivery.*"
+  ],
+  "depends_on": {
+    "L0": ["design_system.contracts.*"],
+    "L3": [
+      "design_system.cognition.review.leo",
+      "design_system.cognition.review.arbitration"
+    ]
+  },
+  "io": false
+}

@@ -20,11 +20,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl  # noqa: E402
-from orch.executor import (  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.orchestration.stages.executor import (  # noqa: E402
     EXIT_ENV, EXIT_TIMEOUT, ST_ABORT, ST_ENV, StageContext)
-from orch.node_exec import NodeExecutor  # noqa: E402
+from design_system.infrastructure.execution.node_exec import NodeExecutor  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 
 
 class _FakeClient:
@@ -60,7 +62,7 @@ class _WritingClient(_FakeClient):
 
 class _Base(unittest.TestCase):
     def setUp(self):
-        self.decl = Decl.load(ROOT / "stages.yaml")
+        self.decl = load_stages(ROOT / "config" / "stages.yaml")
         self.tmp = Path(tempfile.mkdtemp(prefix="orch-inputs-"))
         self.staging = self.tmp / "staging" / "req"
         self.staging.mkdir(parents=True, exist_ok=True)

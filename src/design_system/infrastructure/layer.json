@@ -1,0 +1,21 @@
+{
+  "layer": "L1",
+  "name": "infrastructure",
+  "owns": [
+    "Journal / 阶段账本 / 事实账本 / 产物与请求登记",
+    "树状态存储、配置与 REQ 加载、工作区路径",
+    "LLAAT / Claude / 模型网关 / 检索",
+    "进程执行、pi 日志、树级救火",
+    "时钟实现"
+  ],
+  "exports": [
+    "design_system.infrastructure.journal.*",
+    "design_system.infrastructure.storage.*",
+    "design_system.infrastructure.execution.*",
+    "design_system.infrastructure.process.*"
+  ],
+  "depends_on": {
+    "L0": ["design_system.contracts.*"]
+  },
+  "io": true
+}

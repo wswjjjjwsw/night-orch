@@ -1,0 +1,20 @@
+{
+  "layer": "L2",
+  "name": "kernel",
+  "owns": [
+    "节点生命周期与状态机",
+    "树内调度与恢复",
+    "四类动作落树与硬闸",
+    "通用叶预算执行与机械判据"
+  ],
+  "exports": [
+    "design_system.kernel.lifecycle.*",
+    "design_system.kernel.actions.*",
+    "design_system.kernel.budget.*",
+    "design_system.kernel.scheduler.engine"
+  ],
+  "depends_on": {
+    "L0": ["design_system.contracts.*"]
+  },
+  "io": false
+}

@@ -16,19 +16,21 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl  # noqa: E402
-from orch.executor import (  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.orchestration.stages.executor import (  # noqa: E402
     EXIT_ENV, EXIT_SHAPE, ST_ABORT, ST_ENV, ST_OK, StageContext)
-from orch.node_exec import NodeExecutor  # noqa: E402
+from design_system.infrastructure.execution.node_exec import NodeExecutor  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 REQ_ID = "llm-gateway-reliability"
 
 
 class TestClaudeNode(unittest.TestCase):
     def setUp(self):
-        self.decl = Decl.load(STAGES)
+        self.decl = load_stages(STAGES)
         self.tmp = Path(tempfile.mkdtemp(prefix="t-claude-node-"))
         self.staging = self.tmp / "staging" / "req"
         self.staging.mkdir(parents=True, exist_ok=True)
@@ -58,7 +60,7 @@ class TestClaudeNode(unittest.TestCase):
         full_env = {"ORCH_NODE_KIND": "claude", "ORCH_NODE_CLAUDE_TOOLS": "none"}
         full_env.update(env or {})
         with mock.patch.dict(os.environ, full_env, clear=False), \
-             mock.patch("common.claude_cli.run_claude", run_claude):
+             mock.patch("design_system.infrastructure.execution.claude_cli.run_claude", run_claude):
             res = NodeExecutor().run(self.decl.get(-1), ctx or self._ctx())
         return res, calls
 
@@ -78,7 +80,7 @@ class TestClaudeNode(unittest.TestCase):
             return self._fake()
 
         with mock.patch.dict(os.environ, env, clear=False), \
-             mock.patch("common.claude_cli.run_claude", run_claude):
+             mock.patch("design_system.infrastructure.execution.claude_cli.run_claude", run_claude):
             NodeExecutor().run(self.decl.get(-1), self._ctx())
         self.assertEqual(calls[0]["tool_profile"], "write")
 

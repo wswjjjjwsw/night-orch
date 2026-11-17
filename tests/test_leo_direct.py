@@ -14,9 +14,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.leo import DirectPiLeoRunner, LlaatLeoRunner  # noqa: E402
-from orch.node_exec import NodeExecutor  # noqa: E402
+from design_system.infrastructure.execution.leo import DirectPiLeoRunner, LlaatLeoRunner  # noqa: E402
+from design_system.infrastructure.execution.node_exec import NodeExecutor  # noqa: E402
 
 
 class _RejectingClient:

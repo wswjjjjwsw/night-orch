@@ -1,0 +1,14 @@
+{
+  "layer": "L0",
+  "name": "contracts",
+  "owns": [
+    "跨层共享的数据合同（DesignRequest/DesignResult/StageSpec/Role/Tree 输出）",
+    "端口协议（执行器、Journal、存储、预算、进程、时钟）",
+    "纯时间工具与状态常量"
+  ],
+  "exports": [
+    "design_system.contracts.*"
+  ],
+  "depends_on": {},
+  "io": false
+}

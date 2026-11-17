@@ -9,13 +9,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel.acts import Tree                          # noqa: E402
-from kernel.land import Land                          # noqa: E402
-from kernel.nodes import Node, POST_DONE, POST_RUNNING  # noqa: E402
-from kernel.recover import Recover                    # noqa: E402
-from kernel.session import Session, session_id        # noqa: E402
-from kernel.store import Store                        # noqa: E402
+from design_system.kernel.actions.acts import Tree                          # noqa: E402
+from design_system.kernel.lifecycle.land import Land                          # noqa: E402
+from design_system.kernel.lifecycle.nodes import Node, POST_DONE, POST_RUNNING  # noqa: E402
+from design_system.kernel.lifecycle.recover import Recover                    # noqa: E402
+from design_system.infrastructure.storage.session import Session, session_id        # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store                        # noqa: E402
 
 
 class TestRecover(unittest.TestCase):

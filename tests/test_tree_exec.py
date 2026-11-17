@@ -9,13 +9,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl, StageSpec, TreeBinding      # noqa: E402
-from orch.executor import StageContext                   # noqa: E402
-from orch.tree_exec import TreeExecutor                  # noqa: E402
+from design_system.contracts.stages import Decl, StageSpec, TreeBinding      # noqa: E402
+from design_system.orchestration.stages.executor import StageContext                   # noqa: E402
+from design_system.infrastructure.execution.tree_exec import TreeExecutor                  # noqa: E402
 
 
-def _spec(executor="kernel/bin/tree", **kw) -> StageSpec:
+def _spec(executor="bin/tree", **kw) -> StageSpec:
     tb = TreeBinding(
         executor=executor,
         argv=["run", "--input", "{input}", "--run-id", "{run_id}"],
@@ -25,7 +26,7 @@ def _spec(executor="kernel/bin/tree", **kw) -> StageSpec:
         pending="out/未决清单.md",
         **kw)
     return StageSpec(n=3, name="设计推敲", form="tree", covers=[3, 4, 5],
-                     prompt="prompts/03-design-tree.md", artifact="07-迭代计划.md",
+                     prompt="prompts/orchestration/03-design-tree.md", artifact="07-迭代计划.md",
                      gate="stage-close", l3=[], tree=tb)
 
 

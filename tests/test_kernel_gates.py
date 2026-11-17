@@ -10,9 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel import gates as kg  # noqa: E402
-from kernel.store import Store  # noqa: E402
+from design_system.kernel.actions import gates as kg  # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store  # noqa: E402
 
 
 class TestFiveGates(unittest.TestCase):

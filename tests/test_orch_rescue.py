@@ -10,13 +10,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common.claude import (  # noqa: E402
+from design_system.infrastructure.execution.claude import (  # noqa: E402
     INJECT_PROMPT, ClaudeLauncher, DryLauncher, TreeDownSignals)
-from orch.decl import Decl, StageSpec  # noqa: E402
-from orch.orchestrator import Orchestrator, OrchConfig  # noqa: E402
-from orch.rescue import StageRescue  # noqa: E402
+from design_system.contracts.stages import Decl, StageSpec  # noqa: E402
+from design_system.orchestration.stages.orchestrator import Orchestrator, OrchConfig  # noqa: E402
+from design_system.infrastructure.process.stage_rescue import StageRescue  # noqa: E402
 from tests.stub_llaat import StubLlaat  # noqa: E402
+from tests.orchkit import make_orchestrator
 
 
 def _fake_claude(dirpath: Path) -> Path:
@@ -32,7 +34,7 @@ def _fake_claude(dirpath: Path) -> Path:
 
 def _spec(n: int = 0) -> StageSpec:
     return StageSpec(n=n, name="问题界定", form="node", covers=[n],
-                     prompt="prompts/00-scope.md", artifact="00-问题界定.md",
+                     prompt="prompts/orchestration/00-scope.md", artifact="00-问题界定.md",
                      gate="stage-close", l3=[])
 
 
@@ -106,12 +108,12 @@ class TestTestFuse(unittest.TestCase):
     """
 
     def test_测试进程_能被识别(self):
-        from common.claude import under_test_runner
+        from design_system.infrastructure.execution.claude import under_test_runner
         self.assertTrue(under_test_runner())
 
     def test_缺省命令_测试进程拒拉(self):
         import os
-        from common.claude import ALLOW_REAL_ENV, ClaudeLaunchError
+        from design_system.infrastructure.execution.claude import ALLOW_REAL_ENV, ClaudeLaunchError
         if str(os.environ.get(ALLOW_REAL_ENV, "")).strip().lower() in (
                 "1", "true", "yes", "on"):
             self.skipTest(f"{ALLOW_REAL_ENV}=1，本进程允许真拉")
@@ -132,16 +134,13 @@ class TestRescueProdWiring(unittest.TestCase):
         shutil.rmtree(self.staging, ignore_errors=True)
 
     def test_装配默认_真launcher(self):
-        decl = Decl.from_dict({"version": 1, "delivery": [], "stages": [
-            {"n": 0, "name": "x", "form": "node", "covers": [0],
-             "prompt": "prompts/00-scope.md", "artifact": "a.md",
-             "gate": "stage-close", "l3": []}]})
-        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig())   # 不注入 rescue
-        self.staging.mkdir(parents=True, exist_ok=True)
-        orch._ensure_helpers(self.staging)
-        desc = orch.rescue.describe()
-        self.assertIsInstance(orch.rescue.launcher, ClaudeLauncher)  # 真 launcher
-        self.assertFalse(desc["launcher"].get("dry"))                # 非 dry
+        # L5 生产装配：orchestrator_kwargs 的 rescue_factory 必须注入真 ClaudeLauncher
+        from design_system.entrypoints.assembly.wiring import orchestrator_kwargs
+        kw = orchestrator_kwargs(ROOT, StubLlaat(), lambda rid: self.staging)
+        rs = kw["rescue_factory"](self.staging)
+        desc = rs.describe()
+        self.assertIsInstance(rs.launcher, ClaudeLauncher)
+        self.assertFalse(desc["launcher"].get("dry"))
         self.assertTrue(desc["launcher"]["cmd"])
 
 

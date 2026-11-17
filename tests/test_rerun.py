@@ -10,29 +10,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common.claude import DryLauncher  # noqa: E402
-from orch.decl import Decl  # noqa: E402
-from orch.ledger import Ledger, ST_VERIFIED  # noqa: E402
-from orch.orchestrator import RC_ENV, RC_OK, Orchestrator, OrchConfig  # noqa: E402
-from orch.rescue import StageRescue  # noqa: E402
-from orch.rerun import plan_rerun, rerun  # noqa: E402
+from design_system.infrastructure.execution.claude import DryLauncher  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.infrastructure.journal.stage_ledger import Ledger, ST_VERIFIED  # noqa: E402
+from design_system.orchestration.stages.orchestrator import RC_ENV, RC_OK, Orchestrator, OrchConfig  # noqa: E402
+from design_system.infrastructure.process.stage_rescue import StageRescue  # noqa: E402
+from design_system.entrypoints.integration.rerun import plan_rerun, rerun  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 from tests.stub_llaat import StubLlaat  # noqa: E402
+from tests.orchkit import make_orchestrator
 
 # 合成 decl：主推进域 [-1,0,1,2] 全是 node（无 tree），delivery 空 ⇒ rerun 能干净收口
 RAW = {"version": 1, "delivery": [], "stages": [
     {"n": -1, "name": "入口SOP", "form": "node", "covers": [-1],
      "prompt": "prompts/-1-entry.md", "artifact": "ENTRY.md", "gate": "entry-check", "l3": []},
     {"n": 0, "name": "问题界定", "form": "node", "covers": [0],
-     "prompt": "prompts/00-scope.md", "artifact": "00-问题界定.md", "gate": "stage-close", "l3": []},
+     "prompt": "prompts/orchestration/00-scope.md", "artifact": "00-问题界定.md", "gate": "stage-close", "l3": []},
     {"n": 1, "name": "需求结构化", "form": "node", "covers": [1],
-     "prompt": "prompts/01-requirements.md", "artifact": "01-需求结构化.md", "gate": "stage-close", "l3": []},
+     "prompt": "prompts/orchestration/01-requirements.md", "artifact": "01-需求结构化.md", "gate": "stage-close", "l3": []},
     {"n": 2, "name": "选驱动", "form": "node", "covers": [2],
-     "prompt": "prompts/02-drivers.md", "artifact": "02-驱动清单.md", "gate": "stage-close", "l3": []},
+     "prompt": "prompts/orchestration/02-drivers.md", "artifact": "02-驱动清单.md", "gate": "stage-close", "l3": []},
 ]}
 
 # 全链 decl（含交付层 8/9/10 + 中段 tree 环节 3）——D1 复现用
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class TestRerun(unittest.TestCase):
@@ -48,7 +51,7 @@ class TestRerun(unittest.TestCase):
         # 第一趟：stage 1 故意失败（-1、0 成功，2 未跑）
         stub1 = StubLlaat(fail_stages={1})
         # ★ D2：env 失败会触发救火 hook ⇒ 显式注入 DryLauncher（绝不真拉 claude）。
-        orch = Orchestrator(decl, ROOT, stub1, OrchConfig(max_env_retry=0, max_rework=0),
+        orch = make_orchestrator(decl, ROOT, stub1, OrchConfig(max_env_retry=0, max_rework=0),
                             rescue=StageRescue(self.staging, launcher=DryLauncher()))
         rc1 = orch.run(self.req)
         self.assertEqual(rc1, RC_ENV)                     # 环境类失败耗尽
@@ -85,7 +88,7 @@ class TestRerun(unittest.TestCase):
     def test_from_抬高地板(self):
         decl = Decl.from_dict(RAW)
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, OrchConfig())
+        orch = make_orchestrator(decl, ROOT, stub, OrchConfig())
         orch.run(self.req, max_stages=2)                  # 只跑 -1、0
         led = Ledger.at(self.staging / "ledger.jsonl")
         plan = plan_rerun(decl, led, self.staging, from_n=2)
@@ -96,7 +99,7 @@ class TestRerun(unittest.TestCase):
     def test_无失败点_无需重跑(self):
         decl = Decl.from_dict(RAW)
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, OrchConfig())
+        orch = make_orchestrator(decl, ROOT, stub, OrchConfig())
         orch.run(self.req)                                # 全跑完（全 verified）
         rc = rerun(decl, ROOT, StubLlaat(), self.req, config=OrchConfig())
         self.assertEqual(rc, RC_OK)
@@ -123,9 +126,9 @@ class TestRerunDeliveryRecovery(unittest.TestCase):
 
     def _first_run_fail_at_delivery(self, req: str, staging: Path) -> None:
         """全链跑一趟，但交付环节 9 故意失败（注入 DryLauncher，绝不真拉 claude）。"""
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub1 = StubLlaat(fail_stages={9})
-        orch1 = Orchestrator(decl, ROOT, stub1, OrchConfig(),
+        orch1 = make_orchestrator(decl, ROOT, stub1, OrchConfig(),
                              rescue=StageRescue(staging, launcher=DryLauncher()))
         rc1 = orch1.run(req)
         self.assertNotEqual(rc1, RC_OK)
@@ -133,7 +136,7 @@ class TestRerunDeliveryRecovery(unittest.TestCase):
                          "第一趟（交付 9 失败）不该有 FINAL.md")
 
     def test_交付层失败_rerun可恢复_rc0_且FINAL落盘(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         self._first_run_fail_at_delivery(self.req, self.staging)
 
         led = Ledger.at(self.staging / "ledger.jsonl")
@@ -157,7 +160,7 @@ class TestRerunDeliveryRecovery(unittest.TestCase):
             self.assertEqual(led2.status(n), ST_VERIFIED, f"n={n}")
 
     def test_交付层失败_from9_与_from8_都能恢复(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         for from_n in (9, 8):
             req = f"{self.req}-f{from_n}"
             staging = ROOT / "staging" / req

@@ -12,15 +12,17 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel import config as kconfig  # noqa: E402
+from design_system.contracts import roles as kconfig  # noqa: E402
+from design_system.infrastructure.config.roles_loader import load_roles
 
-ROLE_YAML = ROOT / "kernel" / "role.yaml"
+ROLE_YAML = ROOT / "config" / "roles.yaml"
 
 
 class TestConfigValid(unittest.TestCase):
     def setUp(self) -> None:
-        self.cfg = kconfig.Config.load(ROLE_YAML)
+        self.cfg = load_roles(ROLE_YAML)
         self.raw = yaml.safe_load(ROLE_YAML.read_text(encoding="utf-8"))
 
     def test_六个内置role齐全(self) -> None:
@@ -101,7 +103,7 @@ class TestConfigInvalid(unittest.TestCase):
 
     def test_文件不存在(self) -> None:
         with self.assertRaises(kconfig.ConfigError):
-            kconfig.Config.load(ROOT / "kernel" / "nope.yaml")
+            load_roles(ROOT / "kernel" / "nope.yaml")
 
 
 if __name__ == "__main__":

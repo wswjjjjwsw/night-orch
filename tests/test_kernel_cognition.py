@@ -11,14 +11,17 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel import contract  # noqa: E402
-from kernel.acts import Acts, Tree  # noqa: E402
-from kernel.cli import offline_responder  # noqa: E402
-from kernel.config import Config  # noqa: E402
-from kernel.facts import FactLedger  # noqa: E402
-from kernel.nodes import Node, POST_DONE  # noqa: E402
-from kernel.store import Store  # noqa: E402
+from design_system.contracts import tree as contract  # noqa: E402
+from design_system.kernel.actions.acts import Acts, Tree
+from design_system.kernel.budget.leaf_budget import LeafBudget, LeafLimits  # noqa: E402
+from design_system.entrypoints.cli.tree import offline_responder  # noqa: E402
+from design_system.contracts.roles import Config  # noqa: E402
+from design_system.infrastructure.storage.facts import FactLedger  # noqa: E402
+from design_system.kernel.lifecycle.nodes import Node, POST_DONE  # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store  # noqa: E402
+from design_system.infrastructure.config.roles_loader import load_roles
 from tests.stub_tree import make_offline  # noqa: E402
 
 
@@ -26,7 +29,7 @@ class TestMinimalSpawn(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name))
-        self.acts = Acts(Config.load(ROOT / "kernel" / "role.yaml"), self.store)
+        self.acts = Acts(load_roles(ROOT / "config" / "roles.yaml"), self.store)
         self.tree = Tree(run_id="r")
         self.root = Node(id="root", role="根", auth="all")
         self.tree.add(self.root)
@@ -69,15 +72,14 @@ class TestMinimalSpawn(unittest.TestCase):
 
     def test_求解叶预算触顶停止派发(self):
         self.tree.add(Node(id="root.e0", parent="root", role="执行", state="完成", batch=1))
-        with mock.patch.dict(os.environ, {"ORCH_MAX_SOLVE_LEAVES": "1"}):
-            limits = self.acts.leaf_limits()
-            out = self.acts.spawn(self.root, {"children": [
-                {"目标": "写 B", "期望": "y"}]}, self.tree, batch=2)
+        self.acts.leaf_budget = LeafBudget(LeafLimits(solve=1, probe=2, review=1))
+        out = self.acts.spawn(self.root, {"children": [
+            {"目标": "写 B", "期望": "y"}]}, self.tree, batch=2)
         self.assertEqual(out.created, [])
         self.assertEqual(out.dropped, 1)
         self.assertTrue(any(v.gate == "leaf_budget" for v in self.acts.violations.all()))
-        counts = self.acts.leaf_counts(self.tree)
-        self.assertGreaterEqual(counts["solve"], limits["solve"])
+        counts = self.acts.leaf_budget.counts(self.tree)
+        self.assertGreaterEqual(counts["solve"], 1)
 
 
 class TestZeroLeafDelivery(unittest.TestCase):

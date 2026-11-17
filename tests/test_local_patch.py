@@ -8,11 +8,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.artifacts import ArtifactStore  # noqa: E402
-from orch.budget import BudgetAccount, BudgetExhausted, BudgetLimits  # noqa: E402
-from orch.journal import Journal  # noqa: E402
-from orch.local_patch import LocalPatcher, PatchError  # noqa: E402
+from design_system.infrastructure.storage.artifacts import ArtifactStore  # noqa: E402
+from design_system.infrastructure.journal.budget_account import BudgetAccount, BudgetExhausted, BudgetLimits  # noqa: E402
+from design_system.infrastructure.journal.run_journal import Journal  # noqa: E402
+from design_system.orchestration.repair.local_patch import LocalPatcher, PatchError  # noqa: E402
 
 
 class TestLocalPatch(unittest.TestCase):

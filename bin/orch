@@ -4,7 +4,7 @@
 # 本文件里【没有】任何条件判断 / 循环 / 函数 / 字符串处理 / 错误处理 / 退出码逻辑。
 # 业务逻辑一律在 orch/ 的 Python 里。
 # b 注：路径为 macmini 上的固定安装位（~/night/orch）。迁移根目录时同步改这两行。
-exec env PYTHONPATH="/Users/wswjjjjwsw/night/orch" \
+exec env PYTHONPATH="/Users/wswjjjjwsw/night/orch/src" \
     ORCH_STAGING_ROOT="/Users/wswjjjjwsw/night/orch-workspace" \
     ORCH_CLAUDE_CMD="/Users/wswjjjjwsw/.local/bin/claude -p --dangerously-skip-permissions" \
     ORCH_NODES_MAX="32" \
@@ -15,4 +15,4 @@ exec env PYTHONPATH="/Users/wswjjjjwsw/night/orch" \
     ORCH_TREE_PARENT_KIND="claude" \
     ORCH_CLAUDE_SCHEMA="1" \
     ORCH_MAX_PROMPT_CHARS="90000" \
-    /Users/wswjjjjwsw/night/orch/.venv/bin/python3 -m orch "$@"
+    /Users/wswjjjjwsw/night/orch/.venv/bin/python3 -m design_system.entrypoints.cli.orch "$@"

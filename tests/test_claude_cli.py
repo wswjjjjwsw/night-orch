@@ -16,8 +16,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common import claude_cli  # noqa: E402
+from design_system.infrastructure.execution import claude_cli  # noqa: E402
 
 
 class _FakeProc:

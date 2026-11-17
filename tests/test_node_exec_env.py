@@ -15,17 +15,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common.claude import DryLauncher  # noqa: E402
-from common.llaat import LlaatError, LlaatUnreachable  # noqa: E402
-from orch.decl import Decl  # noqa: E402
-from orch.executor import (  # noqa: E402
+from design_system.infrastructure.execution.claude import DryLauncher  # noqa: E402
+from design_system.infrastructure.execution.llaat import LlaatError, LlaatUnreachable  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.orchestration.stages.executor import (  # noqa: E402
     EXIT_ENV, EXIT_SHAPE, ST_ENV, ST_REWORK, StageContext)
-from orch.node_exec import NodeExecutor  # noqa: E402
-from orch.orchestrator import RC_ENV, Orchestrator, OrchConfig  # noqa: E402
-from orch.rescue import StageRescue  # noqa: E402
+from design_system.infrastructure.execution.node_exec import NodeExecutor  # noqa: E402
+from design_system.orchestration.stages.orchestrator import RC_ENV, Orchestrator, OrchConfig  # noqa: E402
+from design_system.infrastructure.process.stage_rescue import StageRescue  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
+from tests.orchkit import make_orchestrator
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class _RaisingClient:
@@ -42,7 +45,7 @@ class _RaisingClient:
 
 class TestNodeExecEnvClass(unittest.TestCase):
     def setUp(self):
-        self.decl = Decl.load(STAGES)
+        self.decl = load_stages(STAGES)
         self.staging = Path(tempfile.mkdtemp(prefix="t05-env-")) / "staging" / "req"
         self.staging.mkdir(parents=True, exist_ok=True)
 
@@ -75,7 +78,7 @@ class TestNodeExecEnvClass(unittest.TestCase):
             #   测试套件卡住 1800s、耗额度，staging 现场留在仓库里（env-<uuid8>）。
             #   ⇒ env 类用例一律注入 DryLauncher（与 test_rerun / test_orchestrator 同口径）。
             rescue = StageRescue(staging, launcher=DryLauncher())
-            orch = Orchestrator(self.decl, ROOT, _RaisingClient(LlaatUnreachable("down")),
+            orch = make_orchestrator(self.decl, ROOT, _RaisingClient(LlaatUnreachable("down")),
                                 OrchConfig(max_env_retry=0), rescue=rescue)
             rc = orch.run(req)
             self.assertEqual(rc, RC_ENV)          # 环境不可用 ⇒ 3（而非裸 traceback/1）

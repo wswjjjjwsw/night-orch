@@ -8,15 +8,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel.acts import Acts, ActsError, Tree                    # noqa: E402
-from kernel.config import Config                                 # noqa: E402
-from kernel.nodes import Node, POST_PENDING                      # noqa: E402
-from kernel.store import Store                                   # noqa: E402
+from design_system.kernel.actions.acts import Acts, ActsError, Tree                    # noqa: E402
+from design_system.contracts.roles import Config                                 # noqa: E402
+from design_system.kernel.lifecycle.nodes import Node, POST_PENDING                      # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store                                   # noqa: E402
+from design_system.infrastructure.config.roles_loader import load_roles
 
 
 def _cfg():
-    return Config.load(ROOT / "kernel" / "role.yaml")
+    return load_roles(ROOT / "config" / "roles.yaml")
 
 
 def _acts(store=None):
@@ -78,7 +80,7 @@ class TestActsPlanSpawnMergeLeaf(unittest.TestCase):
         self.assertEqual(kids[0].role, "执行")
         self.assertEqual(kids[0].batch, 1)
         self.assertEqual(kids[0].state, POST_PENDING)
-        self.assertEqual(kids[0].role_prompt, "kernel/prompts/执行.md")
+        self.assertEqual(kids[0].role_prompt, "prompts/cognition/执行.md")
 
     def test_spawn_clamps_children_per_round(self):
         node = self.tree.root()   # 根 max_children_per_round=4（2026-10-19）

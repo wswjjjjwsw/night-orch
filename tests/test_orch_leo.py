@@ -13,14 +13,17 @@ from typing import Any, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl  # noqa: E402
-from orch.leo import (  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.infrastructure.execution.leo import (  # noqa: E402
     DELIVER_REVIEW_STAGES, DryLeoRunner, Leo, collect_prompt_inputs)
-from orch.orchestrator import RC_OK, Orchestrator, OrchConfig  # noqa: E402
+from design_system.orchestration.stages.orchestrator import RC_OK, Orchestrator, OrchConfig  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 from tests.stub_llaat import StubLlaat  # noqa: E402
+from tests.orchkit import make_orchestrator
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class StubLeoRunner:
@@ -73,12 +76,12 @@ class TestLeoUnit(unittest.TestCase):
     def test_prompt改动审核(self):
         stub = StubLeoRunner()
         leo = Leo(self.d, runner=stub)
-        v = leo.review_prompt_change("diff --git a/prompts/00-scope.md ...",
-                                     paths=["prompts/00-scope.md"])
+        v = leo.review_prompt_change("diff --git a/prompts/orchestration/00-scope.md ...",
+                                     paths=["prompts/orchestration/00-scope.md"])
         self.assertEqual(v.kind, "prompt_change")
         call = stub.calls[-1]
         self.assertEqual(call["kind"], "prompt_change")
-        self.assertIn("prompts/00-scope.md", call["prompt"])
+        self.assertIn("prompts/orchestration/00-scope.md", call["prompt"])
         self.assertIn("视同代码改动", call["prompt"])
 
     def test_非json回吐_判需修改_不静默通过(self):
@@ -107,7 +110,7 @@ class TestLeoUnit(unittest.TestCase):
         self.assertTrue(any(r.get("kind") == "prompt_change" for r in leo.read_log()))
 
 
-class TestLeoWiredInOrchestrator(unittest.TestCase):
+class TestLeoWiredInmake_orchestrator(unittest.TestCase):
     """★ A4·接到调用点：离线全链里交付层 ⑧/⑩ 确实被 leo-profile 调起。"""
 
     def setUp(self):
@@ -120,10 +123,10 @@ class TestLeoWiredInOrchestrator(unittest.TestCase):
 
     def test_交付层_leo终审被调起(self):
         os.environ["ORCH_TREE_OFFLINE"] = "1"
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub_leo = StubLeoRunner()
         leo = Leo(self.staging, runner=stub_leo)          # 注入桩 runner
-        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
+        orch = make_orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_OK)
         stages_called = [c["stage"] for c in stub_leo.calls]
@@ -148,12 +151,12 @@ class TestLeoProdWiring(unittest.TestCase):
     def _one_stage_decl(self) -> Decl:
         return Decl.from_dict({"version": 1, "delivery": [], "stages": [
             {"n": 0, "name": "x", "form": "node", "covers": [0],
-             "prompt": "prompts/00-scope.md", "artifact": "a.md",
+             "prompt": "prompts/orchestration/00-scope.md", "artifact": "a.md",
              "gate": "stage-close", "l3": []}]})
 
     def test_装配默认_llaat_非dry(self):
         decl = self._one_stage_decl()
-        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig())   # 不注入 leo
+        orch = make_orchestrator(decl, ROOT, StubLlaat(), OrchConfig())   # 不注入 leo
         self.staging.mkdir(parents=True, exist_ok=True)
         orch._ensure_helpers(self.staging)
         d = orch.leo.describe()
@@ -162,10 +165,10 @@ class TestLeoProdWiring(unittest.TestCase):
         self.assertEqual(d["runner"]["agent"], "leo-profile")
 
     def test_prompt改动_由编排器真实调起(self):
-        decl = Decl.load(STAGES)                                     # 全链(prompt 输入齐全)
+        decl = load_stages(STAGES)                                     # 全链(prompt 输入齐全)
         stub_leo = StubLeoRunner()
         leo = Leo(self.staging, runner=stub_leo)
-        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
+        orch = make_orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
         self.staging.mkdir(parents=True, exist_ok=True)
         orch._ensure_helpers(self.staging)
         # 预置旧基线: 把全部输入的 sha 写成错的, 下次即判有改动
@@ -178,10 +181,10 @@ class TestLeoProdWiring(unittest.TestCase):
         self.assertTrue(any(r.get("kind") == "prompt_change" for r in leo.read_log()))
 
     def test_无改动_不审(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub_leo = StubLeoRunner()
         leo = Leo(self.staging, runner=stub_leo)
-        orch = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
+        orch = make_orchestrator(decl, ROOT, StubLlaat(), OrchConfig(), leo=leo)
         self.staging.mkdir(parents=True, exist_ok=True)
         orch._ensure_helpers(self.staging)
         orch._guard_prompt_changes(self.staging)                      # 首轮: 记基线, 不审

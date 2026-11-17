@@ -9,8 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel import prompts as kp  # noqa: E402
+from design_system.cognition.context import prompt_assembly as kp  # noqa: E402
 
 
 class TestAssemble(unittest.TestCase):

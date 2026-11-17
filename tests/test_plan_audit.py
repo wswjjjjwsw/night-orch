@@ -10,13 +10,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel import contract as contract_mod          # noqa: E402
-from kernel.acts import Tree                          # noqa: E402
-from kernel.cli import offline_responder              # noqa: E402
-from kernel.nodes import Node, POST_DONE              # noqa: E402
-from kernel.report import Report                      # noqa: E402
-from kernel.store import Store                        # noqa: E402
+from design_system.contracts import tree as contract_mod          # noqa: E402
+from design_system.kernel.actions.acts import Tree                          # noqa: E402
+from design_system.entrypoints.cli.tree import offline_responder              # noqa: E402
+from design_system.kernel.lifecycle.nodes import Node, POST_DONE              # noqa: E402
+from design_system.kernel.lifecycle.report import Report                      # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store                        # noqa: E402
 from tests.stub_tree import make_offline              # noqa: E402
 
 

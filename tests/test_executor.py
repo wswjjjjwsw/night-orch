@@ -8,24 +8,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl, StageSpec  # noqa: E402
-from orch.executor import (  # noqa: E402
+from design_system.contracts.stages import Decl, StageSpec  # noqa: E402
+from design_system.orchestration.stages.executor import (  # noqa: E402
     EXIT_ENV, ST_ABORT, ST_OK, StageContext, StageExecutor, StageResult,
     dispatch)
-from orch.node_exec import NodeExecutor  # noqa: E402
-from orch.tree_exec import TreeExecutor  # noqa: E402
+from design_system.infrastructure.execution.node_exec import NodeExecutor  # noqa: E402
+from design_system.infrastructure.execution.tree_exec import TreeExecutor  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 from tests.stub_llaat import StubLlaat  # noqa: E402
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class TestDispatch(unittest.TestCase):
     def setUp(self) -> None:
-        self.decl = Decl.load(STAGES)
+        self.decl = load_stages(STAGES)
         self.ctx = StageContext(req_id="t", root=ROOT,
                                 staging_dir=Path("/tmp/none"), decl=self.decl,
-                                client=StubLlaat())
+                                client=StubLlaat(),
+                                executors={"node": NodeExecutor(),
+                                           "tree": TreeExecutor()})
 
     def test_node_分派(self):
         self.assertIsInstance(dispatch(self.decl.get(0), self.ctx), NodeExecutor)
@@ -50,7 +54,7 @@ class TestTreeExecutorNotReady(unittest.TestCase):
     """
 
     def test_tree_内核未就绪_明确错误_不当成功(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         ctx = StageContext(req_id="t", root=ROOT, staging_dir=Path("/tmp/none"),
                            decl=decl, client=StubLlaat())
         spec = decl.get(3)
@@ -66,7 +70,7 @@ class TestTreeExecutorNotReady(unittest.TestCase):
         spec = StageSpec(n=98, name="x", form="tree", prompt="p", artifact="a",
                          covers=[98], tree=None)
         ctx = StageContext(req_id="t", root=ROOT, staging_dir=Path("/tmp/none"),
-                           decl=Decl.load(STAGES), client=StubLlaat())
+                           decl=load_stages(STAGES), client=StubLlaat())
         res = TreeExecutor().run(spec, ctx)
         self.assertNotEqual(res.status, ST_OK)
 

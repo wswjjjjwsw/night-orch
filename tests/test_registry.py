@@ -9,9 +9,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.contracts import DesignRequest  # noqa: E402
-from orch.registry import RequestConflict, RequestRegistry  # noqa: E402
+from design_system.contracts.design import DesignRequest  # noqa: E402
+from design_system.infrastructure.storage.registry import RequestConflict, RequestRegistry  # noqa: E402
 
 
 class TestRegistry(unittest.TestCase):

@@ -11,8 +11,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.req import (  # noqa: E402
+from design_system.infrastructure.storage.req import (  # noqa: E402
     EXPLORE_ENTRY_SOP, SKIP_STAGES, Req, _scan_overrides)
 
 # 与既有 REQ/react-loop.md 同形的样例（首行本体 + --- + 交底正文里含指令）

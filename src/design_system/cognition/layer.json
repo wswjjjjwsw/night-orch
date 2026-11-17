@@ -1,0 +1,26 @@
+{
+  "layer": "L3",
+  "name": "cognition",
+  "owns": [
+    "范围定界与 Gap/计划策略",
+    "探索与派发指令",
+    "收敛与收束策略",
+    "上下文组装与事实暴露策略",
+    "审查/仲裁/Leo 裁决策略"
+  ],
+  "exports": [
+    "design_system.cognition.policies.*",
+    "design_system.cognition.review.leo",
+    "design_system.cognition.review.arbitration",
+    "design_system.cognition.review.audit",
+    "design_system.cognition.context.prompt_assembly"
+  ],
+  "depends_on": {
+    "L0": ["design_system.contracts.*"],
+    "L2": [
+      "design_system.kernel.lifecycle.*",
+      "design_system.kernel.actions.*"
+    ]
+  },
+  "io": false
+}

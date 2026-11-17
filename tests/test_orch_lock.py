@@ -16,8 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.cli import (  # noqa: E402
+from design_system.entrypoints.cli.orch import (  # noqa: E402
     DEFAULT_LOCK_NAME, RC_LOCKED, LockBusy, RunLock, acquire_run_lock, lock_path)
 
 

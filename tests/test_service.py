@@ -12,12 +12,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.contracts import (  # noqa: E402
+from design_system.contracts.design import (  # noqa: E402
     DELIVERY_DEGRADED, DELIVERY_VERIFIED, EXEC_FINISHED, EXEC_READY,
     DesignRequest)
-from orch.orchestrator import OrchConfig  # noqa: E402
-from orch.service import DesignService, RunNotFound, ServiceConfig, ServiceError  # noqa: E402
+from design_system.orchestration.stages.orchestrator import OrchConfig  # noqa: E402
+from design_system.entrypoints.integration.service import DesignService, RunNotFound, ServiceConfig, ServiceError  # noqa: E402
 from tests.stub_llaat import StubLlaat  # noqa: E402
 
 STAGES_TMPL = """version: 1
@@ -27,7 +28,7 @@ stages:
     name: 环节甲
     form: node
     covers: [0]
-    prompt: prompts/00-scope.md
+    prompt: prompts/orchestration/00-scope.md
     artifact: 00-甲.md
     gate: stage-filled
     l3: []
@@ -36,7 +37,7 @@ stages:
     name: 环节乙
     form: node
     covers: [1]
-    prompt: prompts/01-requirements.md
+    prompt: prompts/orchestration/01-requirements.md
     artifact: 01-乙.md
     gate: stage-filled
     l3: []
@@ -83,7 +84,7 @@ class TestService(unittest.TestCase):
 
     def test_同ID不同内容冲突(self):
         self.svc.submit(self._req())
-        from orch.registry import RequestConflict
+        from design_system.infrastructure.storage.registry import RequestConflict
         with self.assertRaises(RequestConflict):
             self.svc.submit(self._req(goal="另一个目标"))
 

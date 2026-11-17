@@ -7,16 +7,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl  # noqa: E402
-from orch.promptasm import PromptAsm  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.infrastructure.execution.promptasm import PromptAsm  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class TestPromptAsm(unittest.TestCase):
     def setUp(self) -> None:
-        self.decl = Decl.load(STAGES)
+        self.decl = load_stages(STAGES)
 
     def test_含五层与预算(self):
         asm = PromptAsm(ROOT, budget=4000)

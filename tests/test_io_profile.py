@@ -13,12 +13,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import (IO_BALANCED, IO_PROFILES, IO_READ, IO_WRITE,  # noqa: E402
+from design_system.contracts.stages import (IO_BALANCED, IO_PROFILES, IO_READ, IO_WRITE,  # noqa: E402
                        Decl, DeclError, StageSpec)
-from orch.promptasm import PromptAsm  # noqa: E402
+from design_system.infrastructure.execution.promptasm import PromptAsm  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class TestIoField(unittest.TestCase):
@@ -26,7 +28,7 @@ class TestIoField(unittest.TestCase):
         self.assertEqual(set(IO_PROFILES), {"read-heavy", "write-heavy", "balanced"})
 
     def test_解析与取值(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         self.assertEqual(decl.get(0).io, IO_BALANCED)     # 取证 + 写现象表
         self.assertEqual(decl.get(8).io, IO_READ)          # 审核类：读远多于写
         self.assertEqual(decl.get(2).io, IO_WRITE)         # 打分写清单
@@ -39,7 +41,7 @@ class TestIoField(unittest.TestCase):
                  "io": "heavy"}]})
 
     def test_逐单覆盖重建不丢_io(self):
-        eff = Decl.load(STAGES).without([-1])
+        eff = load_stages(STAGES).without([-1])
         self.assertEqual(eff.get(0).io, IO_BALANCED)
         self.assertEqual(eff.get(9).io, IO_READ)
 
@@ -49,7 +51,7 @@ class TestIoRender(unittest.TestCase):
         self.asm = PromptAsm(ROOT)
 
     def _spec(self, **kw):
-        base = dict(n=0, name="问题界定", form="node", prompt="prompts/00-scope.md",
+        base = dict(n=0, name="问题界定", form="node", prompt="prompts/orchestration/00-scope.md",
                     artifact="00-问题界定.md", gate="stage-close")
         base.update(kw)
         return StageSpec(**base)

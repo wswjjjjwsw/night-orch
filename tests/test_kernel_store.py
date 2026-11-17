@@ -10,8 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel.store import JSONL_NAMES, Store, StoreError  # noqa: E402
+from design_system.infrastructure.storage.tree_store import JSONL_NAMES, Store, StoreError  # noqa: E402
 
 
 class TestStore(unittest.TestCase):

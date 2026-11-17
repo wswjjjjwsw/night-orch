@@ -1,0 +1,21 @@
+{
+  "layer": "L5",
+  "name": "entrypoints",
+  "owns": [
+    "外部合同接入（submit/status/advance）",
+    "CLI 与 JSON 输出",
+    "依赖组装与实现注入"
+  ],
+  "exports": [
+    "design_system.entrypoints.*",
+    "design_system.__main__"
+  ],
+  "depends_on": {
+    "L0": ["design_system.contracts.*"],
+    "L1": ["design_system.infrastructure.*"],
+    "L2": ["design_system.kernel.*"],
+    "L3": ["design_system.cognition.*"],
+    "L4": ["design_system.orchestration.*"]
+  },
+  "io": true
+}

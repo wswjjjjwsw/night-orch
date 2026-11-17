@@ -9,11 +9,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel.config import Config                      # noqa: E402
-from kernel.llm import (                              # noqa: E402
+from design_system.contracts.roles import Config                      # noqa: E402
+from design_system.infrastructure.execution.model_gateway import (                              # noqa: E402
     THINKING_MAP, LlaatRunner, ModelGateway, StubRunner)
-from kernel.store import Store                        # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store                        # noqa: E402
+from design_system.infrastructure.config.roles_loader import load_roles
 
 
 class FakeClient:
@@ -42,7 +44,7 @@ class FakeClient:
 
 class TestParams(unittest.TestCase):
     def setUp(self):
-        self.cfg = Config.load(ROOT / "kernel" / "role.yaml")
+        self.cfg = load_roles(ROOT / "config" / "roles.yaml")
         self.store = Store(Path(tempfile.mkdtemp()))
         self.gw = ModelGateway(self.cfg, self.store, StubRunner(lambda p, q: "{}"))
 
@@ -105,7 +107,7 @@ class TestRunners(unittest.TestCase):
 
 class TestGatewayCall(unittest.TestCase):
     def setUp(self):
-        self.cfg = Config.load(ROOT / "kernel" / "role.yaml")
+        self.cfg = load_roles(ROOT / "config" / "roles.yaml")
         self.store = Store(Path(tempfile.mkdtemp()))
         self.store.ensure_dirs()
 

@@ -1,6 +1,6 @@
 """tests.test_t05_offline —— A1 离线电池：桩 LLAAT + 桩 tree 跑 -1..3 全链（含交付层）。
 
-★ 全离线：不联网、不 submit 真 LLAAT、不起真模型；tree 环节走 ``kernel/bin/tree --offline``。
+★ 全离线：不联网、不 submit 真 LLAAT、不起真模型；tree 环节走 ``bin/tree --offline``。
 一条命令即全链：``Orchestrator.run`` 推 -1/0/1/2/3（3 是 form=tree）+ 尾段交付 8/9/10。
 """
 from __future__ import annotations
@@ -15,13 +15,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl  # noqa: E402
-from orch.ledger import EV_STAGE_SUBMIT, Ledger, ST_VERIFIED  # noqa: E402
-from orch.orchestrator import RC_OK, Orchestrator, OrchConfig  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.infrastructure.journal.stage_ledger import EV_STAGE_SUBMIT, Ledger, ST_VERIFIED  # noqa: E402
+from design_system.orchestration.stages.orchestrator import RC_OK, Orchestrator, OrchConfig  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 from tests.stub_llaat import StubLlaat  # noqa: E402
+from tests.orchkit import make_orchestrator
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 # 各环节产物（前段 node + 中段 tree 收口 + 交付层）
 ARTIFACTS = ("ENTRY.md", "00-问题界定.md", "01-需求结构化.md", "02-驱动清单.md",
@@ -39,9 +42,9 @@ class TestOfflineBattery(unittest.TestCase):
         shutil.rmtree(self.staging, ignore_errors=True)
 
     def test_全链_离线跑通(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, OrchConfig())
+        orch = make_orchestrator(decl, ROOT, stub, OrchConfig())
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_OK)
 
@@ -92,8 +95,8 @@ class TestOfflineBattery(unittest.TestCase):
 
     def test_进程退出码_成功(self):
         """同一条命令的 rc 语义：全链成功 ⇒ 0。"""
-        decl = Decl.load(STAGES)
-        rc = Orchestrator(decl, ROOT, StubLlaat(), OrchConfig()).run(self.req)
+        decl = load_stages(STAGES)
+        rc = make_orchestrator(decl, ROOT, StubLlaat(), OrchConfig()).run(self.req)
         self.assertEqual(rc, 0)
 
 

@@ -7,8 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common.llaat import LlaatClient, LlaatError, LlaatUnreachable  # noqa: E402
+from design_system.infrastructure.execution.llaat import LlaatClient, LlaatError, LlaatUnreachable  # noqa: E402
 
 
 class TestLlaatReadOnly(unittest.TestCase):

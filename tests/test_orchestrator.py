@@ -11,16 +11,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common.claude import DryLauncher  # noqa: E402
-from orch.decl import Decl  # noqa: E402
-from orch.ledger import EV_OVERRIDE, Ledger, ST_PENDING, ST_VERIFIED  # noqa: E402
-from orch.orchestrator import (  # noqa: E402
+from design_system.infrastructure.execution.claude import DryLauncher  # noqa: E402
+from design_system.contracts.stages import Decl  # noqa: E402
+from design_system.infrastructure.journal.stage_ledger import EV_OVERRIDE, Ledger, ST_PENDING, ST_VERIFIED  # noqa: E402
+from design_system.orchestration.stages.orchestrator import (  # noqa: E402
     RC_ENV, RC_NEED_HUMAN, RC_OK, RC_WALL, Orchestrator, OrchConfig)
-from orch.rescue import StageRescue  # noqa: E402
+from design_system.infrastructure.process.stage_rescue import StageRescue  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 from tests.stub_llaat import StubLlaat  # noqa: E402
+from tests.orchkit import make_orchestrator
 
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 def _cfg(verbose: bool = False, max_rework: int = 2, max_env_retry: int = 2) -> OrchConfig:
@@ -31,7 +34,7 @@ def _tree_decl(executor: str) -> Decl:
     """只含一个 n=3 form=tree 环节的 decl（executor 可指定）。"""
     return Decl.from_dict({"version": 1, "delivery": [], "stages": [
         {"n": 3, "name": "设计推敲", "form": "tree", "covers": [3],
-         "prompt": "prompts/03-design-tree.md", "artifact": "07-迭代计划.md",
+         "prompt": "prompts/orchestration/03-design-tree.md", "artifact": "07-迭代计划.md",
          "gate": "stage-close", "l3": [],
          "tree": {"executor": executor,
                   "argv": ["run", "--input", "{input}", "--run-id", "{run_id}"],
@@ -50,9 +53,9 @@ class TestStubRun(unittest.TestCase):
         shutil.rmtree(self.staging, ignore_errors=True)
 
     def test_推到_1到2_verified(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        orch = make_orchestrator(decl, ROOT, stub, _cfg())
         rc = orch.run(self.req, max_stages=4)
         self.assertEqual(rc, RC_WALL)                 # 停于限值 ⇒ 如实报「未走完」
         led = Ledger.at(self.staging / "ledger.jsonl")
@@ -64,9 +67,9 @@ class TestStubRun(unittest.TestCase):
         self.assertEqual(len(stub.calls), 4)              # 正好 4 拍
 
     def test_node_一趟中间物(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        orch = make_orchestrator(decl, ROOT, stub, _cfg())
         orch.run(self.req, max_stages=1)
         call = stub.calls[0]
         self.assertIn("L0 · 系统框", call["prompt"])       # 装配含五层
@@ -87,15 +90,15 @@ class TestStubRun(unittest.TestCase):
              "prompt": "prompts/-1-entry.md", "artifact": "ENTRY.md",
              "gate": "entry-check", "l3": []},
             {"n": 0, "name": "问题界定", "form": "node", "covers": [0],
-             "prompt": "prompts/00-scope.md", "artifact": "00-问题界定.md",
+             "prompt": "prompts/orchestration/00-scope.md", "artifact": "00-问题界定.md",
              "gate": "stage-close", "l3": []},
             {"n": 9, "name": "压缩交付", "form": "node", "covers": [9],
-             "prompt": "prompts/09-deliver.md", "artifact": "FINAL.md",
+             "prompt": "prompts/orchestration/09-deliver.md", "artifact": "FINAL.md",
              "gate": "deliver-gate", "l3": []},
         ]}
         decl = Decl.from_dict(raw)
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        orch = make_orchestrator(decl, ROOT, stub, _cfg())
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_OK)
         led = Ledger.at(self.staging / "ledger.jsonl")
@@ -105,9 +108,9 @@ class TestStubRun(unittest.TestCase):
         self.assertIsNotNone(led.derive()["frozen"])
 
     def test_内容失败_判断需人(self):
-        decl = Decl.load(STAGES)
+        decl = load_stages(STAGES)
         stub = StubLlaat(responder=lambda tags: "")      # 空正文 ⇒ 闸 rc=1 ⇒ 回退
-        orch = Orchestrator(decl, ROOT, stub, _cfg(max_rework=1))
+        orch = make_orchestrator(decl, ROOT, stub, _cfg(max_rework=1))
         rc = orch.run(self.req, max_stages=1)
         self.assertEqual(rc, RC_NEED_HUMAN)
 
@@ -116,7 +119,7 @@ class TestStubRun(unittest.TestCase):
         # ★ D2：env 失败会触发救火 hook ⇒ 注入 DryLauncher（绝不真拉 claude）。
         decl = _tree_decl("kernel/bin/__missing__")
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, _cfg(),
+        orch = make_orchestrator(decl, ROOT, stub, _cfg(),
                             rescue=StageRescue(self.staging, launcher=DryLauncher()))
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_ENV)
@@ -125,10 +128,10 @@ class TestStubRun(unittest.TestCase):
         self.assertEqual(len(stub.calls), 0)              # tree 不经桩客户端（走子进程）
 
     def test_tree环节_离线跑通(self):
-        # ★ 端到端：外层 → kernel/bin/tree 子进程（离线桩 runner）→ 读回 produces ⇒ verified。
-        decl = _tree_decl("kernel/bin/tree")
+        # ★ 端到端：外层 → bin/tree 子进程（离线桩 runner）→ 读回 produces ⇒ verified。
+        decl = _tree_decl("bin/tree")
         stub = StubLlaat()
-        orch = Orchestrator(decl, ROOT, stub, _cfg())
+        orch = make_orchestrator(decl, ROOT, stub, _cfg())
         os.environ["ORCH_TREE_OFFLINE"] = "1"
         try:
             rc = orch.run(self.req)
@@ -160,10 +163,10 @@ class TestPerReqOverride(unittest.TestCase):
              "prompt": "prompts/-1-entry.md", "artifact": "ENTRY.md",
              "gate": "entry-check", "l3": []},
             {"n": 0, "name": "问题界定", "form": "node", "covers": [0],
-             "prompt": "prompts/00-scope.md", "artifact": "00-问题界定.md",
+             "prompt": "prompts/orchestration/00-scope.md", "artifact": "00-问题界定.md",
              "gate": "stage-close", "l3": []},
             {"n": 9, "name": "压缩交付", "form": "node", "covers": [9],
-             "prompt": "prompts/09-deliver.md", "artifact": "FINAL.md",
+             "prompt": "prompts/orchestration/09-deliver.md", "artifact": "FINAL.md",
              "gate": "deliver-gate", "l3": []},
         ]}
         return Decl.from_dict(raw)
@@ -175,7 +178,7 @@ class TestPerReqOverride(unittest.TestCase):
         self._write_req("细化我的超大型 react 系统\n\n---\n\n"
                         "本单 EXPLORE_ENTRY_SOP=off（入口 SOP 跳过）。\n")
         stub = StubLlaat()
-        orch = Orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
+        orch = make_orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_OK)
         led = Ledger.at(self.staging / "ledger.jsonl")
@@ -191,7 +194,7 @@ class TestPerReqOverride(unittest.TestCase):
 
     def test_无REQ文件_不跳过(self):
         stub = StubLlaat()
-        orch = Orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
+        orch = make_orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_OK)
         led = Ledger.at(self.staging / "ledger.jsonl")
@@ -201,7 +204,7 @@ class TestPerReqOverride(unittest.TestCase):
     def test_SKIP_STAGES_跳过指定环节(self):
         self._write_req("一句话需求\n\nSKIP_STAGES=0\n")
         stub = StubLlaat()
-        orch = Orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
+        orch = make_orchestrator(self._decl(), ROOT, stub, _cfg(), req_dir=self.tmp_req)
         rc = orch.run(self.req)
         self.assertEqual(rc, RC_OK)
         led = Ledger.at(self.staging / "ledger.jsonl")

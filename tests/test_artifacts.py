@@ -8,9 +8,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.artifacts import ArtifactStore  # noqa: E402
-from orch.journal import Journal  # noqa: E402
+from design_system.infrastructure.storage.artifacts import ArtifactStore  # noqa: E402
+from design_system.infrastructure.journal.run_journal import Journal  # noqa: E402
 
 
 class TestArtifacts(unittest.TestCase):

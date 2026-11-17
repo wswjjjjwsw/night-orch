@@ -7,16 +7,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.decl import Decl, DeclError, FORM_NODE, FORM_TREE  # noqa: E402
+from design_system.contracts.stages import Decl, DeclError, FORM_NODE, FORM_TREE  # noqa: E402
+from design_system.infrastructure.storage.stages_loader import load_stages
 
 FIX = ROOT / "tests" / "fixtures"
-STAGES = ROOT / "stages.yaml"
+STAGES = ROOT / "config" / "stages.yaml"
 
 
 class TestValidDecl(unittest.TestCase):
     def setUp(self) -> None:
-        self.decl = Decl.load(STAGES)
+        self.decl = load_stages(STAGES)
 
     def test_环节域(self):
         self.assertEqual(self.decl.domain, [-1, 0, 1, 2, 3, 8, 9, 10])
@@ -34,7 +36,7 @@ class TestValidDecl(unittest.TestCase):
         self.assertEqual(s3.covers, [3, 4, 5, 6, 7])
         self.assertTrue(s3.is_tree)
         self.assertIsNotNone(s3.tree)
-        self.assertEqual(s3.tree.executor, "kernel/bin/tree")
+        self.assertEqual(s3.tree.executor, "bin/tree")
         self.assertIn("00-*.md", s3.tree.input_globs)
         self.assertIn("src-*.md", s3.tree.input_globs)   # ★ 环节 3 吃原始材料 src-*.md
 
@@ -53,8 +55,8 @@ class TestValidDecl(unittest.TestCase):
 
     def test_prompt_是相对引用(self):
         s = self.decl.get(0)
-        self.assertEqual(s.prompt, "prompts/00-scope.md")
-        self.assertTrue(s.prompt_path(ROOT).as_posix().endswith("prompts/00-scope.md"))
+        self.assertEqual(s.prompt, "prompts/orchestration/00-scope.md")
+        self.assertTrue(s.prompt_path(ROOT).as_posix().endswith("prompts/orchestration/00-scope.md"))
 
     def test_摘要行(self):
         text = "\n".join(self.decl.summary_lines())
@@ -64,7 +66,7 @@ class TestValidDecl(unittest.TestCase):
 
 class TestValidMinimal(unittest.TestCase):
     def test_最小样例(self):
-        d = Decl.load(FIX / "minimal-valid.yaml")
+        d = load_stages(FIX / "minimal-valid.yaml")
         self.assertEqual(d.domain, [0, 3])
         self.assertEqual(d.get(3).covers, [3, 4, 5, 6, 7])
 
@@ -73,7 +75,7 @@ class TestWithout(unittest.TestCase):
     """★ 逐单覆盖：Decl.without(skip) 去环节，不改原名、不改真源文件。"""
 
     def setUp(self) -> None:
-        self.decl = Decl.load(STAGES)
+        self.decl = load_stages(STAGES)
 
     def test_去掉入口SOP_不改原对象(self):
         eff = self.decl.without([-1])
@@ -99,28 +101,28 @@ class TestWithout(unittest.TestCase):
     def test_重建保留tree绑定(self):
         eff = self.decl.without([-1])
         s3 = eff.get(3)
-        self.assertEqual(s3.tree.executor, "kernel/bin/tree")
+        self.assertEqual(s3.tree.executor, "bin/tree")
         self.assertIn("src-*.md", s3.tree.input_globs)
 
 
 class TestInvalidDecl(unittest.TestCase):
     def test_缺form_raise(self):
         with self.assertRaises(DeclError) as ctx:
-            Decl.load(FIX / "bad-missing-form.yaml")
+            load_stages(FIX / "bad-missing-form.yaml")
         self.assertIn("form", str(ctx.exception))
 
     def test_tree形态缺tree子对象_raise(self):
         with self.assertRaises(DeclError) as ctx:
-            Decl.load(FIX / "bad-tree-without-tree.yaml")
+            load_stages(FIX / "bad-tree-without-tree.yaml")
         self.assertIn("tree", str(ctx.exception))
 
     def test_node形态带tree子对象_raise(self):
         with self.assertRaises(DeclError):
-            Decl.load(FIX / "bad-node-with-tree.yaml")
+            load_stages(FIX / "bad-node-with-tree.yaml")
 
     def test_文件不存在_raise(self):
         with self.assertRaises(DeclError):
-            Decl.load(ROOT / "no-such-file.yaml")
+            load_stages(ROOT / "no-such-file.yaml")
 
     def test_from_dict_缺version_raise(self):
         with self.assertRaises(DeclError):
@@ -157,12 +159,12 @@ class TestInvalidDecl(unittest.TestCase):
 
 class TestMainCli(unittest.TestCase):
     def test_main_ok(self):
-        from orch import decl as decl_mod
-        self.assertEqual(decl_mod.main([str(STAGES)]), 0)
+        from design_system.infrastructure.storage import stages_loader
+        self.assertEqual(stages_loader.main([str(STAGES)]), 0)
 
     def test_main_bad(self):
-        from orch import decl as decl_mod
-        self.assertEqual(decl_mod.main([str(FIX / "bad-missing-form.yaml")]), 2)
+        from design_system.infrastructure.storage import stages_loader
+        self.assertEqual(stages_loader.main([str(FIX / "bad-missing-form.yaml")]), 2)
 
 
 if __name__ == "__main__":

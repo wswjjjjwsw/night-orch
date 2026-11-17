@@ -9,8 +9,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from orch.ledger import (  # noqa: E402
+from design_system.infrastructure.journal.stage_ledger import (  # noqa: E402
     Ledger, LedgerError, ST_PENDING, ST_SUBMITTED, ST_VERIFIED,
     EV_STAGE_SUBMIT, EV_STAGE_VERIFIED, EV_STAGE_REWORK, EV_REDO, EV_FREEZE)
 

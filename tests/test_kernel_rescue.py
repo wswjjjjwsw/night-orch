@@ -9,13 +9,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from common.claude import (                          # noqa: E402
+from design_system.infrastructure.execution.claude import (                          # noqa: E402
     INJECT_PROMPT, ClaudeLauncher, TreeDownSignals, whole_tree_down)
-from kernel.acts import Tree                         # noqa: E402
-from kernel.nodes import Node                        # noqa: E402
-from kernel.rescue import DryLauncher, TreeRescue    # noqa: E402
-from kernel.store import Store                       # noqa: E402
+from design_system.kernel.actions.acts import Tree                         # noqa: E402
+from design_system.kernel.lifecycle.nodes import Node                        # noqa: E402
+from design_system.infrastructure.process.tree_rescue import DryLauncher, TreeRescue    # noqa: E402
+from design_system.infrastructure.storage.tree_store import Store                       # noqa: E402
 
 
 def _fake_claude(dirpath: Path) -> Path:

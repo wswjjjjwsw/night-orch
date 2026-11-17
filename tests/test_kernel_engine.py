@@ -9,10 +9,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
-from kernel.cli import offline_responder                     # noqa: E402
-from kernel.llm import StubRunner                            # noqa: E402
-from kernel.nodes import Node, POST_DONE, POST_PENDING      # noqa: E402
+from design_system.entrypoints.cli.tree import offline_responder                     # noqa: E402
+from design_system.infrastructure.execution.model_gateway import StubRunner                            # noqa: E402
+from design_system.kernel.lifecycle.nodes import Node, POST_DONE, POST_PENDING      # noqa: E402
 from tests.stub_tree import make_offline                     # noqa: E402
 
 
