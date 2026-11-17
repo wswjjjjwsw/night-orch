@@ -75,6 +75,9 @@ class DesignService:
         self.orch_config = orch_config or OrchConfig()
         self.orch_config.verbose = self.orch_config.verbose or config.verbose
         self.orch_options: Dict[str, Any] = {}
+        from design_system.infrastructure.execution.gate import Gate
+        Gate.strict_deliver = str(os.environ.get("ORCH_STRICT_DELIVER", "0")).lower() in (
+            "1", "true", "yes", "on")
         self.leo = leo
         self.rescue = rescue
         self.arb = arb
