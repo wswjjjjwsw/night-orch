@@ -47,12 +47,12 @@ MERGE_DIRECTIONS: Tuple[str, ...] = ("再派", "切分", "收束")
 # ── spawn 键（逐字照 76 §3.3②）──────────────────────────────────────────
 SPAWN_REQUIRED: Tuple[str, ...] = ("children",)
 SPAWN_ALLOWED: Tuple[str, ...] = ("children",)
-CHILD_REQUIRED: Tuple[str, ...] = ("role", "context", "judge", "验收标准", "auth")
-CHILD_ALLOWED: Tuple[str, ...] = ("role", "overrides", "context", "judge", "验收标准", "auth")
+CHILD_REQUIRED: Tuple[str, ...] = ("role", "summary", "context", "judge", "验收标准", "auth")
+CHILD_ALLOWED: Tuple[str, ...] = ("role", "wp", "summary", "overrides", "context", "judge", "验收标准", "auth")
 
 # ── plan 键（逐字照 76 §3.3③）───────────────────────────────────────────
 PLAN_REQUIRED: Tuple[str, ...] = ("要点",)
-PLAN_ALLOWED: Tuple[str, ...] = ("要点",)
+PLAN_ALLOWED: Tuple[str, ...] = ("要点", "work_packages", "merge_points", "test_plan", "open_questions")
 
 # ── leaf 键（逐字照 76 §3.3④，已删 kind/children）────────────────────────
 LEAF_REQUIRED: Tuple[str, ...] = ("reply", "未决")
@@ -210,11 +210,39 @@ def _check_plan(p: Dict[str, Any]) -> List[str]:
     vs: List[str] = []
     vs += _unknown_keys(p, PLAN_ALLOWED, "plan")
     if "要点" not in p:
-        vs.append("形状不合：plan 缺必填键 '要点'")
+        if not p.get("work_packages"):
+            vs.append("形状不合：plan 缺必填键 '要点'（或至少给 work_packages）")
     elif not isinstance(p["要点"], list):
         vs.append("形状不合：plan.要点 必须是数组")
     elif not p["要点"]:
         vs.append("形状不合：plan.要点 不能为空")
+    wps = p.get("work_packages")
+    if wps is not None:
+        if not isinstance(wps, list):
+            vs.append("形状不合：plan.work_packages 必须是数组")
+        else:
+            if not wps:
+                vs.append("形状不合：plan.work_packages 不能为空")
+            elif len(wps) < 2:
+                vs.append("形状不合：plan.work_packages 至少 2 个（把这一层拆细）")
+            for i, wp in enumerate(wps):
+                if not isinstance(wp, dict):
+                    vs.append("形状不合：work_packages[%d] 必须是对象" % i)
+                    continue
+                for k in ("id", "title", "required_sections", "acceptance"):
+                    if k not in wp:
+                        vs.append("形状不合：work_packages[%d] 缺键 %r" % (i, k))
+                if "required_sections" in wp and not isinstance(wp["required_sections"], list):
+                    vs.append("形状不合：work_packages[%d].required_sections 必须是数组" % i)
+                for k in ("covers", "source_refs", "contracts", "depends_on",
+                          "failure_modes", "decisions"):
+                    if k in wp and not isinstance(wp[k], list):
+                        vs.append("形状不合：work_packages[%d].%s 必须是数组" % (i, k))
+                for k in ("integration_check",):
+                    if k in wp and not isinstance(wp[k], str):
+                        vs.append("形状不合：work_packages[%d].%s 必须是字符串" % (i, k))
+                if "section_questions" in wp and not isinstance(wp["section_questions"], dict):
+                    vs.append("形状不合：work_packages[%d].section_questions 必须是对象" % i)
     return vs
 
 

@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 from kernel import gates as gates_mod
 from kernel.config import Config, ConfigError
 from kernel.engine import Engine, REPO_ROOT
-from kernel.llm import LlaatRunner, ModelGateway, StubRunner
+from kernel.llm import ClaudeRunner, LlaatRunner, ModelGateway, StubRunner
 from kernel.store import Store
 
 RC_OK = 0
@@ -54,6 +54,7 @@ def offline_responder(prompt: str, params: Dict[str, Any]) -> str:
         roles = ["规划", "规划"] if role == "根" else ["执行", "执行", "执行"]
         children = [{
             "role": r,
+            "summary": "%s：离线桩子节点" % r,
             "context": "%s 的落点（离线桩）" % r,
             "judge": {"chars_min": 10},
             "验收标准": "有正文且非空",
@@ -67,7 +68,7 @@ def offline_responder(prompt: str, params: Dict[str, Any]) -> str:
     return json.dumps({
         "reply": "已按落点产出正文。",
         "未决": [{"type": "缺信息", "what": "示例未决", "why": "离线桩"}],
-        "doc": "# 离线正文（%s）\n\n（离线桩产出，非空以便过收口闸。）" % role,
+        "doc": "# 离线正文（%s）\n\n%s" % (role, "离线桩产出，用于验证收口闸与 WBS 覆盖。" * 160),
     }, ensure_ascii=False)
 
 
@@ -99,12 +100,14 @@ def _read_inputs(input_dir: Optional[str], globs: List[str]) -> str:
 
 
 def _make_gateway(cfg: Config, store: Store, offline: bool, src: str) -> ModelGateway:
+    claude_runner: Any = None
     if offline:
         runner: Any = StubRunner(offline_responder)
     else:
         from common.llaat import LlaatClient
         runner = LlaatRunner(LlaatClient(), src=src)
-    return ModelGateway(cfg, store, runner, src=src)
+        claude_runner = ClaudeRunner(src=src)
+    return ModelGateway(cfg, store, runner, src=src, claude_runner=claude_runner)
 
 
 def _env_int(name: str, default: int) -> int:

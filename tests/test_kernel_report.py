@@ -47,6 +47,20 @@ class TestReport(unittest.TestCase):
         self.assertEqual(v["verdict"], "通过")
         self.assertEqual(v["root_state"], "完成")
 
+    def test_verdict_coverage_ignores_failed_nodes(self):
+        self.tree.root().result = {"work_packages": [
+            {"id": "WP1", "title": "字段定义", "required_sections": ["s"]},
+        ]}
+        self.tree.add(Node(id="root.c1.1", parent="root", role="执行",
+                           state="失败", batch=1, merge={"wp": "WP1"},
+                           result={"失败": "字数不够", "机械模板": True}))
+        v = self.report.verdict(self.tree, exit_class="完成",
+                                produces_rel="out/迭代计划.md",
+                                pending_rel="out/未决清单.md")
+        self.assertEqual(v["wbs_total"], 1)
+        self.assertEqual(v["wbs_covered"], 0)
+        self.assertEqual(v["uncovered_wps"], ["WP1"])
+
     def test_write_all(self):
         self.store.append_jsonl("rounds.jsonl",
                                 {"node": "root", "role": "根", "act": "merge",

@@ -43,10 +43,10 @@ class TestConfigValid(unittest.TestCase):
 
     def test_effective由act覆盖(self) -> None:
         self.assertEqual(self.cfg.effective("根", "spawn")["thinking"], "none")
-        self.assertEqual(self.cfg.effective("根", "plan")["thinking"], "low")
-        self.assertEqual(self.cfg.effective("根", "spawn")["ctx_budget"], 8192)
-        self.assertEqual(self.cfg.effective("根", "plan")["ctx_budget"], 32768)
-        self.assertEqual(self.cfg.effective("规划", "merge")["ctx_budget"], 16384)
+        self.assertEqual(self.cfg.effective("根", "plan")["thinking"], "medium")
+        self.assertEqual(self.cfg.effective("根", "spawn")["ctx_budget"], 32000)
+        self.assertEqual(self.cfg.effective("根", "plan")["ctx_budget"], 48000)
+        self.assertEqual(self.cfg.effective("规划", "merge")["ctx_budget"], 40000)
 
     def test_叶子无act(self) -> None:
         with self.assertRaises(kconfig.ConfigError):

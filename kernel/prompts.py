@@ -13,6 +13,8 @@ token 估计：本层无分词器，按 :data:`CHARS_PER_TOKEN` 粗估（取自 
 
 from __future__ import annotations
 
+import os
+
 from typing import Any, Dict, Optional, Tuple
 
 __all__ = [
@@ -55,12 +57,45 @@ CONTRACT_TEXT: Dict[str, str] = {
 ```""",
     "spawn": """```json
 {
-  "children": [{"role":"…","overrides":{…},"context":"…","judge":{…},"验收标准":"…","auth":"…"}]
+  "children": [{"role":"…","wp":"WP1","summary":"这个子节点干什么（20~60 字）","overrides":{…},"context":"…","judge":{…},"验收标准":"…","auth":"…"}]
 }
-```""",
+```
+// ★ 合法取值域（必读，写错会被驱动器丢弃/整轮作废）：
+//   role     只能是：规划 / 决策 / 执行 / 调研 / 审计（子不能再叫「根」）
+//   wp       写本子负责的工作包 id（如 "WP1" / "WP1.2"）；父没写时驱动器按顺序兜底
+//   summary  ★ 必填：20~60 字，读者只看这一句就知道这个子节点干什么；不要写“完成设计”这类空话
+//   overrides 只能写：ctx_budget / think_budget / out_budget（只放宽预算，不能授予能力；
+//             不要写 act / target / max_tokens / role —— 这些不是 overrides）
+//   judge    只能写：json_keys / chars_min / chars_max（不要写 exit_class / why / verdict）
+//            json_keys 只能取叶子契约的键：reply / 未决 / doc / edits
+//            （要卡正文长度就用 chars_min/chars_max；不要把正文小标题写成 json_keys）""",
     "plan": """```json
-{ "要点": ["这一层要哪几块 + 每块一句话"] }
-```""",
+{
+  "要点": ["这一层要哪几块 + 每块一句话"],
+  "work_packages": [{
+    "id": "WP1",
+    "title": "这一包做什么",
+    "covers": ["3","4"],
+    "required_sections": ["必交小节1","必交小节2","必交小节3","必交小节4"],
+    "acceptance": "拿什么判这一包做完",
+    "source_refs": ["src-xx.md:12-18"],
+    "merge_point": "和哪一包在哪合并",
+    "contracts": ["共享字段/接口/不变量（别的包按这个写）"],
+    "depends_on": ["WP2"],
+    "integration_check": "怎么验证这一包和依赖包接上了（可执行）",
+    "failure_modes": ["这一包最可能怎么失败"],
+    "decisions": ["第二段规划补：已拍定的设计取舍（2 条）"],
+    "section_questions": {"必交小节1": "执行叶子写这一节前必须先回答的问题"}
+  }],
+  "merge_points": ["跨包合并点"],
+  "test_plan": ["怎么验证"],
+  "open_questions": ["还要谁拍板"]
+}
+```
+// ★ 根节点：输出 8~10 个包；每包 4~5 个 required_sections；covers 合起来覆盖阶段 3/4/5/6/7。
+//   每包必须给 contracts / depends_on / integration_check / failure_modes。
+// ★ 非根父：work_packages 是这一包的 2~3 个子节（id 用 WPx.y），不要重复整棵树的包。
+// ★ decisions / section_questions 由第二段规划补丁写入；第一段可以留空。""",
     "leaf": """```json
 {
   "reply": "20~200 字",
@@ -128,6 +163,14 @@ def assemble_report(
         context, truncated = _fit_context(
             role_prompt, orig_context, block, act_label, int(ctx_budget)
         )
+    # ★ 2026-10-18 18:10：LLAT 的硬上限是**字符数**，不是 token。ctx_budget=32768 tok
+    #   会放行 ~65K 字符的 prompt，而 LLAAT 在 24K 字符就整单拒收 —— 根节点第一拍
+    #   因此直接「环境失败」三次、整棵树 3 秒收工。这里按 LLAAT 的上限再卡一次字符数，
+    #   宁可截 context，也不要把整单交给 LLAAT 去拒。
+    max_chars = int(os.environ.get("ORCH_MAX_PROMPT_CHARS", "90000"))
+    if len(_render(role_prompt, context, block, act_label)) > max_chars:
+        context, tr2 = _fit_chars(role_prompt, context, block, act_label, max_chars)
+        truncated = truncated or tr2
 
     text = _render(role_prompt, context, block, act)
     return {
@@ -164,6 +207,29 @@ def _render(role_prompt: str, context: str, block: str, act: Optional[str]) -> s
         (SECTION_CONTRACT % act_label) + "\n" + (block or "").strip(),
     ]
     return "\n\n".join(parts) + "\n"
+
+
+def _fit_chars(
+    role_prompt: str, orig: str, block: str, act_label: str, max_chars: int
+) -> Tuple[str, bool]:
+    """按**字符数**再收一次 context（LLAT 的上限是字符，不是 token）。"""
+    def total(ctx: str) -> int:
+        return len(_render(role_prompt, ctx, block, act_label))
+
+    if total(orig) <= max_chars:
+        return orig, False
+    lo, hi, best = 0, len(orig), -1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = orig[:mid] + TRUNC_MARK
+        if total(cand) <= max_chars:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best < 0:
+        return "", True
+    return orig[:best] + TRUNC_MARK, True
 
 
 def _fit_context(

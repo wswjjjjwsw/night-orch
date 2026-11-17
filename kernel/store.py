@@ -32,7 +32,7 @@ from common import clock
 __all__ = ["StoreError", "Store", "JSONL_NAMES"]
 
 # 内核的「只增」事件流（名字固定）
-JSONL_NAMES = ("rounds.jsonl", "violations.jsonl", "audit.jsonl", "pi-log.jsonl", "rescue.jsonl")
+JSONL_NAMES = ("rounds.jsonl", "violations.jsonl", "audit.jsonl", "pi-log.jsonl", "rescue.jsonl", "plan-audit.jsonl")
 
 
 class StoreError(Exception):

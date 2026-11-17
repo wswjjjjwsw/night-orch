@@ -54,7 +54,8 @@ class TestMerge(unittest.TestCase):
 class TestSpawn(unittest.TestCase):
     def test_正(self) -> None:
         r = kc.check("spawn", {"children": [
-            {"role": "执行", "context": "c", "judge": {}, "验收标准": "s", "auth": "a"}]},
+            {"role": "执行", "summary": "子节点说明", "context": "c",
+             "judge": {}, "验收标准": "s", "auth": "a"}]},
             may_spawn=True)
         self.assertTrue(r.ok, r.violations)
 
@@ -69,7 +70,8 @@ class TestSpawn(unittest.TestCase):
 
     def test_child自创字段(self) -> None:
         r = kc.check("spawn", {"children": [
-            {"role": "执行", "context": "c", "judge": {}, "验收标准": "s", "auth": "a", "多余": 1}]},
+            {"role": "执行", "summary": "子节点说明", "context": "c",
+             "judge": {}, "验收标准": "s", "auth": "a", "多余": 1}]},
             may_spawn=True)
         self.assertFalse(r.ok)
 

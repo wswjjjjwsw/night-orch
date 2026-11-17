@@ -29,7 +29,13 @@ _legacy/            旧件留档（只挪不删、可恢复）
   （加锁在 Python：`orch/cli.py` 用 stdlib `fcntl.flock`——macOS 无 util-linux 的 flock 命令）。
 - **一切模型调用经 LLAAT**（排队 / 并发闸 / 机械判据 / 依赖 / 窗口）转线性；**绝不直连 pi**。
   `common/llaat.py` 与 `kernel/llm.py` 里**不许出现** `subprocess`/`Popen`/`node/bin/pi`/`import pi`。
-- **模型只有 bonsai**（`bonsai2-27b-mlx-2bit`）；thinking 一律 `off` 或 `low`（本地模板无 medium）。
+  **★ 唯一例外（Leo 2026-10-17 批准，登记在此）**：`orch/leo.py` 的 `DirectPiLeoRunner`。
+  leo-profile 的 prompt 短、要的是秒回；而 LLAAT 的 `kind=agent` 只认 `pi`/`qwen`，
+  装不下 `leo-profile` 这个身份（旧实现在每次 run 都打一行「只支持 pi / qwen」，等于从没真跑过）。
+  该 runner 直连 `ccswitch/deepseek-flash`，只在 LLAAT **明确拒收该身份时**降级启用。
+- **模型**：流水线各环节 = 按 8091 **逐次探测**的实服役模型（现在 `bonsai2-27b-mlx-2bit`），
+  禁止写死某个模型名（2026-10-17 删掉了写死 qwen3.6 的 `DEFAULT_MODEL_ID`）；
+  **leo-profile 例外** = `ccswitch/deepseek-flash`。thinking 一律 `off` 或 `low`。
 - **时间一律 ISO 8601**（只用 `common.clock`）。
 - **绝不落 `~/.pi/agent`**（pi 生产目录）；pi 配置面一律在 `<run>/pi-agent/`。
 
@@ -82,6 +88,83 @@ bin/orch rerun --req-id demo --from 3              # 断点重跑（只重跑未
 .venv/bin/python3 scripts/smoke_t05.py             # T05 B 组真机 smoke（触闭窗/排队即停）
 ```
 
+
+## 7 · 2026-10-18 修复记录（改动前先读这一节）
+
+> 背景：探索系统在环节 0 连败 42 次后仍无产物；根因是 **OOM + 工具面 + 取值域**，
+> 不是模型选型。以下改动已落盘并有离线电池覆盖（290 tests OK）。
+
+### 7.1 模型服务（OOM，唯一允许动 LLM 配置的一类）
+- `~/mini/llm-runtime/start_bonsai_daemon.sh`：恢复 **`--quantize-kv-cache --no-prefix-cache`**
+  + `--dflash-max-ctx 114688`。实测 27K token 请求通过（此前 20K~22K 必 Metal OOM）。
+- 回退：`cp start_bonsai_daemon.sh.bak-before-kvquant-20261018-1730 start_bonsai_daemon.sh && launchctl kickstart -k gui/501/com.mini.bonsai`
+- 现场证据：`~/mini/logs/bonsai2-8091.log` 中 12:18 / 13:41 / 14:23 / 14:28 的
+  `[METAL] ... Insufficient Memory`。
+
+### 7.2 node 环节默认走 `kind=text`（不再起 pi agent）
+- `orch/node_exec.py`：默认 `ORCH_NODE_KIND=text`；`=agent` 可回退。
+- 原因（实测）：agent 模式同一拍 42 次提交产物 0 份；会话累计 bash 738 / read 68 /
+  recall 46 / **write 1**。关掉 bash、限 8 次调用后，模型仍在「强制交付」后继续发
+  recall，并输出 2177 token 的工具调用而不是正文。text 模式同模型 32 秒写出 1070 字。
+- 工具面兜底（agent 回退时）：`pi-extensions/force-answer.ts` —— 禁 bash、总调用上限、
+  到点关掉所有工具、要求直接交正文；`no-loop.ts` 不再是默认扩展。
+
+### 7.3 逻辑树叶子默认走 `kind=text`
+- `kernel/llm.py`：叶子 `ORCH_TREE_LEAF_KIND=text`（可回退 agent）。
+  契约本来就是「回吐 doc 正文，驱动器落盘」，不需要 read/write 工具。
+
+### 7.4 产物骨架与自检（去「空输出=结论为空」的陷阱）
+- `orch/node_exec._seed_artifact`：提交前给 Markdown 产物写 `ORCH-SEED` 骨架（n=9 除外）。
+  模型自检一开始就看到文件存在；`stage-filled` 闸拒绝未填的骨架。
+- `orch/promptasm._flip_cmd`：自检命令自解释（还没落盘 / 仍是骨架 / 已落盘 N 行）。
+- `stages.yaml`：0/1/2/9 的 gate 从 `stage-close` 改为 `stage-filled`。
+
+### 7.5 取值域必须进 prompt（79 号文档根因 C）
+- `kernel/prompts.py` 的 spawn 契约补上：role 只能是五个子 role；`overrides` 只能写
+  `ctx_budget/think_budget/out_budget`；`judge` 只能写 `json_keys/chars_min/chars_max`。
+- `kernel/acts.py`：域外键（act/target/max_tokens…）**丢弃并记 violations**，不整轮作废；
+  想授予能力（thinking/may_spawn…）仍硬拒。child judge 也做同样过滤。
+
+### 7.6 LLAAT（只做三处小修，不改架构）
+- `MAX_PROMPT_CHARS` 24000 → **48000**（量化 KV + 114K 上下文的配套；树根要读源稿）。
+- `_effective_lane`：bonsai 档 `parallel_max=0` 时，parallel 任务**改走串行**，
+  不再永远 queued（现场：树根 spawn 一直 queued）。
+- `tier_tick` 异常不再杀 worker 线程（模型忙时探测超时曾让 worker 静默死亡）。
+
+### 7.7 救火（claude）
+- `bin/orch` / `nightly-stages.sh` 显式 export
+  `ORCH_CLAUDE_CMD="~/.local/bin/claude -p --dangerously-skip-permissions"`；
+  `common/claude.py` 代码缺省**仍不自动真拉**（离线电池安全）。
+- `ClaudeLauncher`：stdout 用读线程持续排空（输出 >64KB 不再卡死）；
+  `StageRescue` 注入故障现场（环节/判定/错误/工作区/先读哪三个账本），
+  `INJECT_PROMPT` 逐字保留在首行。
+- 超时 `ORCH_CLAUDE_TIMEOUT_S`（夜间设 1800）。
+
+### 7.8 leo-profile
+- `DirectPiLeoRunner` 改为**直连 ccswitch `deepseek-flash` 的 /chat/completions**
+  （不再起 pi；pi 会把仓库当代码库翻 10 分钟）。
+- 调用点不变：`_guard_prompt_changes` 审 prompt 改动；交付 8/10 终审 + `arb` 仲裁。
+
+### 7.10 2026-10-18 首跑成功（react-loop-v3）
+
+- 全链 verified：`0 / 1 / 2 / 3(tree 3–7) / 8 / 9 / 10`；`-1` 由 REQ 的
+  `EXPLORE_ENTRY_SOP=off` 跳过（FINAL.md 有 `ORCH:ENTRY_SOP_SKIPPED` 标记）。
+- 产物（`~/night/orch-workspace/react-loop-v3/`）：
+  `07-迭代计划.md` 36.8KB（树 14 nodes / 43 rounds + F4/F6 定向补全）、
+  `FINAL.md` 10,189B（五段）、`claims.jsonl` 12 条、`fidelity-10.json` verdict=通过。
+- leo-profile：8 通过；10 先因 `L-shape`（回吐非 JSON）判需修改 ⇒
+  `arbitration.jsonl` 定向回环 10 ⇒ 重跑 ⇒ 10 通过。仲裁链与回环已实证。
+- 交付层本轮补的坑：`_sieve` 只在**整段单一围栏**时剥壳（旧实现会吞掉多围栏长稿）；
+  JSON 产物走 `_sieve_json` 抠纯 JSON；`claims.jsonl` 由驱动器从 FINAL 的 jsonl/锚点派生；
+  `deliver-gate` 生产严格版（五段 + ≥1200 字）；leo HTTP 加 `response_format=json_object`；
+  `arb` 能解析 `"交付层 n=10"` 这类人话 stage。
+- 树侧本轮补的坑：父型链守卫（非根父只能拉叶子）、失败节点不再算 audit blocker、
+  契约别名收敛（`plan_blocks`→`要点` 等）、本地 judge 失败真正生效、重试带拒因。
+- 耗时约 70 分钟（bonsai 单线程）；这是「先跑通一单」的基准，不是性能目标。
+
+### 7.9 运行时上限
+- `bin/orch`：`ORCH_NODES_MAX=16`、`ORCH_MAX_BEATS=30`（bonsai 单线程，先跑通一单）。
+- 备份：全部改动前的原件在 `_patch-20261018/`（含 queue.py / prompts / Python 模块）。
 
 ## 3 · 禁止用 /tmp 作为工作区（2026-10-17 新增，硬规则）
 

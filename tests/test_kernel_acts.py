@@ -24,8 +24,8 @@ def _acts(store=None):
 
 
 def _child(role="执行", **kw):
-    base = {"role": role, "context": "ctx", "judge": {"chars_min": 10},
-            "验收标准": "ok", "auth": "all"}
+    base = {"role": role, "summary": "子节点说明（测试）", "context": "ctx",
+            "judge": {"chars_min": 10}, "验收标准": "ok", "auth": "all"}
     base.update(kw)
     return base
 
@@ -81,12 +81,54 @@ class TestActsPlanSpawnMergeLeaf(unittest.TestCase):
         self.assertEqual(kids[0].role_prompt, "kernel/prompts/执行.md")
 
     def test_spawn_clamps_children_per_round(self):
-        node = self.tree.root()   # 根 max_children_per_round=3
+        node = self.tree.root()   # 根 max_children_per_round=4（2026-10-19）
         kids = [_child() for _ in range(5)]
         out = self.acts.spawn(node, {"children": kids}, self.tree, batch=1)
-        self.assertEqual(len(out.created), 3)
-        self.assertEqual(out.clamped, 2)
+        self.assertEqual(len(out.created), 4)
+        self.assertEqual(out.clamped, 1)
         self.assertTrue(any(v.gate == "children_per_round" for v in self.acts.violations.all()))
+
+    def test_spawn_drops_wp_not_in_parent_wbs(self):
+        node = self.tree.root()
+        node.result = {"work_packages": [{"id": "WP1"}, {"id": "WP2"}]}
+        out = self.acts.spawn(node, {"children": [_child(wp="WP3")]},
+                              self.tree, batch=1)
+        self.assertEqual(out.created, [])
+        self.assertTrue(any(v.gate == "wp_domain" for v in self.acts.violations.all()))
+
+    def test_spawn_drops_done_wp_unless_rework(self):
+        node = self.tree.root()
+        done = Node(id="root.done1", parent="root", role="执行", state="完成", batch=1)
+        done.merge = {"wp": "WP1", "summary": "已完成的 WP1"}
+        self.tree.add(done)
+        out = self.acts.spawn(node, {"children": [_child(wp="WP1"), _child(wp="WP2")]},
+                              self.tree, batch=2)
+        self.assertEqual(len(out.created), 1)
+        self.assertEqual(out.created[0], "root.c2.1")
+        self.assertTrue(any(v.gate == "duplicate_wp" for v in self.acts.violations.all()))
+        # 审核点名的 WP 允许重做
+        self.acts.rework_wps = {"WP1"}
+        out2 = self.acts.spawn(node, {"children": [_child(wp="WP1"), _child(wp="WP2")]},
+                               self.tree, batch=3)
+        self.assertEqual(len(out2.created), 2)
+
+    def test_spawn_caps_repeated_failed_wp(self):
+        node = self.tree.root()
+        node.result = {"work_packages": [{"id": "WP1"}, {"id": "WP2"}]}
+        for i in range(2):
+            bad = Node(id="root.bad%d" % i, parent="root", role="执行",
+                       state="失败", batch=1)
+            bad.merge = {"wp": "WP1", "summary": "失败重试"}
+            self.tree.add(bad)
+        out = self.acts.spawn(node, {"children": [_child(wp="WP1"), _child(wp="WP2")]},
+                              self.tree, batch=2)
+        self.assertEqual(out.created, ["root.c2.1"])
+        self.assertTrue(any(v.gate == "wp_fail_cap" for v in self.acts.violations.all()))
+        # 审核点名的 WP 仍允许重做
+        self.acts.rework_wps = {"WP1"}
+        out2 = self.acts.spawn(node, {"children": [_child(wp="WP1")]},
+                               self.tree, batch=3)
+        self.assertEqual(len(out2.created), 1)
 
     def test_spawn_nodes_max_clamp(self):
         self.tree.nodes_max = 3     # root 已占 1 ⇒ 只能再加 2

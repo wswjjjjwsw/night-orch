@@ -39,7 +39,8 @@ class TestStore(unittest.TestCase):
     def test_jsonl_白名单(self) -> None:
         self.assertEqual(
             set(JSONL_NAMES),
-            {"rounds.jsonl", "violations.jsonl", "audit.jsonl", "pi-log.jsonl", "rescue.jsonl"},
+            {"rounds.jsonl", "violations.jsonl", "audit.jsonl", "pi-log.jsonl", "rescue.jsonl",
+             "plan-audit.jsonl"},
         )
         with self.assertRaises(StoreError):
             self.st.append_jsonl("不存在.jsonl", {})

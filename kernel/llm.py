@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
@@ -28,6 +29,7 @@ __all__ = [
     "LLMResult",
     "Runner",
     "LlaatRunner",
+    "ClaudeRunner",
     "StubRunner",
     "ModelGateway",
 ]
@@ -102,14 +104,17 @@ class LlaatRunner:
             "max_tokens": params.get("max_tokens"),
             "retry_max": params.get("retry_max", 0),
         }
-        if params.get("session_id"):
+        if kind == "agent" and params.get("session_id"):
             extra["session_id"] = params["session_id"]
         if kind == "agent":
             tid = self.client.submit_agent(
                 prompt, workdir=str(params.get("workdir") or ""),
                 agent=params.get("agent", "pi"), **extra)
         else:
-            tid = self.client.submit_text(prompt, judge, **extra)
+            # ★ LLAAT 的 text 判据只做「非空」；真正的 json_keys / chars_min 由
+            #   ModelGateway.call 在本地判（它能剥 ``` 围栏，LLAAT 的 judges 不剥）。
+            #   两边都判同一个 json_keys 会把「带围栏的合法 JSON」在 LLAAT 侧误杀。
+            tid = self.client.submit_text(prompt, {"nonempty": True}, **extra)
         task = self.client.wait(tid)
         return {
             "task_id": tid,
@@ -120,6 +125,48 @@ class LlaatRunner:
             "judge_ok": task.get("judge_ok"),
             "judge_why": task.get("judge_why"),
             "exit_class": task.get("exit_class"),
+        }
+
+
+class ClaudeRunner:
+    """★ 真 runner：把一次 act 交给 mini 上的 Claude Code（--print，禁子代理）。
+
+    只用于 ``kind=claude``（树叶子 / 需要 agent 面的节点）。它走 ccswitch
+    （127.0.0.1:15721），主供应商仍是本地 bonsai；本地失败时 ccswitch 走远端 fallback。
+    """
+
+    def __init__(self, src: str = "tree") -> None:
+        self.src = src
+
+    def describe(self) -> Dict[str, Any]:
+        return {
+            "kind": "claude-cli",
+            "client": "ClaudeRunner",
+            "endpoint": "local backend discovered via LLAAT health",
+            "src": self.src,
+            "direct_pi": False,
+            "subagents": "disabled",
+        }
+
+    def run(self, prompt: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        from common.claude_cli import run_claude
+        act = params.get("act")
+        tool_profile = "none" if act in ("plan", "spawn", "merge", "leaf") else "write"
+        timeout_s = int(os.environ.get("ORCH_CLAUDE_TIMEOUT_S", "1800"))
+        model = os.environ.get("ORCH_CLAUDE_MODEL") or None
+        res = run_claude(prompt, workdir=str(params.get("workdir") or os.getcwd()),
+                         act=act, role=params.get("role"),
+                         tool_profile=tool_profile,
+                         timeout_s=timeout_s, model=model)
+        return {
+            "task_id": "claude-%d" % int(monotonic() * 1000),
+            "state": res.get("state", "failed"),
+            "text": res.get("text", ""),
+            "tool_calls": int(res.get("tool_calls") or 0),
+            "error": res.get("error"),
+            "judge_ok": None,
+            "judge_why": "",
+            "exit_class": None,
         }
 
 
@@ -160,17 +207,19 @@ class ModelGateway:
     """
 
     def __init__(self, config: Any, store: Any, runner: Runner,
-                 *, src: str = "tree") -> None:
+                 *, src: str = "tree", claude_runner: Optional[Runner] = None) -> None:
         self.config = config
         self.store = store
         self.runner = runner
+        self.claude_runner = claude_runner
         self.src = src
 
     # ── 自证：实际调用谁、端点在哪 ───────────────────────────────────────
     def describe(self) -> Dict[str, Any]:
         d = dict(self.runner.describe())
         d["gateway"] = type(self).__name__
-        d["note"] = "内核一切模型调用经 LLAAT；不直连 pi"
+        d["claude_runner"] = self.claude_runner.describe() if self.claude_runner else None
+        d["note"] = "text/父节点经 LLAAT；kind=claude 经 Claude Code（禁子代理）；不直连 pi"
         return d
 
     # ── role/act → LLAAT 提交参数（76 §七）───────────────────────────────
@@ -178,20 +227,33 @@ class ModelGateway:
                    judge: Optional[Dict[str, Any]] = None,
                    session_id: Optional[str] = None,
                    workdir: Optional[str] = None,
-                   tags: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """把 role 的**有效 11 旋钮**映射成一次调用的参数。"""
+                   tags: Optional[Dict[str, Any]] = None,
+                   thinking_override: Optional[str] = None,
+                   max_tokens_override: Optional[int] = None) -> Dict[str, Any]:
+        """把 role 的**有效 11 旋钮**映射成一次调用的参数。
+
+        ``thinking_override`` / ``max_tokens_override``：只给**内部增量调用**用
+        （如第二段规划审计：关思考 + 小输出，避免撞 LLAAT 900s）；不改变 role 配置。
+        """
         eff = self.config.effective(role, act if act in ("plan", "spawn", "merge") else None)
-        thinking = THINKING_MAP.get(str(eff.get("thinking")), "off")
+        thinking = THINKING_MAP.get(str(thinking_override or eff.get("thinking")), "off")
         think_budget = int(eff.get("think_budget") or 0)
         out_budget = int(eff.get("out_budget") or 0)
-        max_tokens = max(1, think_budget + out_budget)
+        max_tokens = (int(max_tokens_override) if max_tokens_override
+                      else max(1, think_budget + out_budget))
         is_leaf = role in LEAF_ROLES
-        kind = "agent" if is_leaf else "text"
+        # ★ 2026-10-18：叶子默认也走 kind=text（纯文本转换，无工具面）。
+        #   现场：同一台模型在 pi agent 模式下 42 次提交 0 产物（bash 738 次 / write 1 次），
+        #   而 text 模式下 32 秒写出 1070 字。叶子的契约本来就是「回吐 doc 正文，驱动器落盘」，
+        #   不需要 read/write 工具。可用 ORCH_TREE_LEAF_KIND=agent 回退。
+        leaf_kind = (os.environ.get("ORCH_TREE_LEAF_KIND") or "text").strip().lower()
+        parent_kind = (os.environ.get("ORCH_TREE_PARENT_KIND") or "text").strip().lower()
+        kind = leaf_kind if is_leaf else parent_kind
         params: Dict[str, Any] = {
             "role": role,
             "act": act,
             "kind": kind,
-            "agent": "pi" if is_leaf else None,
+            "agent": ("claude" if kind == "claude" else ("pi" if is_leaf and kind == "agent" else None)),
             "thinking": thinking,
             "needs_thinking": thinking != "off",
             "think_budget": think_budget,
@@ -216,16 +278,23 @@ class ModelGateway:
              node_id: str = "", run_id: str = "", beat: Any = None,
              session_id: Optional[str] = None,
              workdir: Optional[str] = None,
-             tags: Optional[Dict[str, Any]] = None) -> LLMResult:
+             tags: Optional[Dict[str, Any]] = None,
+             thinking_override: Optional[str] = None,
+             max_tokens_override: Optional[int] = None) -> LLMResult:
         """走一次模型：经 LLAAT 取执行权 → 取回 (text, usage) → 机械判定 → 落 pi-log。"""
         tag = dict(tags or {})
         tag.update({"role": role, "act": act, "node": node_id, "run": run_id, "src": self.src})
         params = self.params_for(role, act, judge=judge, session_id=session_id,
-                                 workdir=workdir, tags=tag)
+                                 workdir=workdir, tags=tag,
+                                 thinking_override=thinking_override,
+                                 max_tokens_override=max_tokens_override)
 
         t0 = monotonic()
+        runner = self.runner
+        if params.get("kind") == "claude" and self.claude_runner is not None:
+            runner = self.claude_runner
         try:
-            raw = self.runner.run(prompt, params)
+            raw = runner.run(prompt, params)
         except Exception as exc:  # noqa: BLE001 — 环境类：取回失败
             self._log(beat, monotonic() - t0, 0, 0, fails=1, role=role, act=act,
                       node=node_id, exit_class=judge_mod.EXIT_ENV, error=str(exc)[:200])

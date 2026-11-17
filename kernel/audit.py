@@ -87,8 +87,15 @@ class Audit:
         findings: List[str] = []
         blockers: List[str] = []
         for n in tree.all():
+            # ★ 2026-10-18 19:00：**失败节点是「发现」，不是「blocker」**。
+            #   旧实现把任何 POST_FAILED 都塞进 blockers ⇒ 只要有一个叶子失败，
+            #   之后每一次「收束」merge 都被引擎判作废 ⇒ 整棵树永远收不了束
+            #   （现场：root.c2.2 一次 2848 字 < 3000，就让 5 层 merge 全部 判据不过）。
+            #   76 §5.1 的纪律是「审计失败 ⇒ 记未审、进最终清单，**不阻塞父收拢**」。
+            #   blockers 保留给将来真正的结构级 blocker（当前没有）。
             if n.state == nodes_mod.POST_FAILED:
-                blockers.append("节点 %s 失败（role=%s）" % (n.id, n.role))
+                findings.append("节点 %s 失败（role=%s）—— 记未审，不阻塞收拢"
+                                % (n.id, n.role))
             if not n.role == SNAPSHOT_ROLE and n.judge_ok is False:
                 findings.append("节点 %s 机械判据不过" % n.id)
         rec = {"event": "full_review", "nodes": len(tree.nodes),

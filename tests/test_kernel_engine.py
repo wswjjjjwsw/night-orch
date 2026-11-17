@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from kernel.cli import offline_responder                     # noqa: E402
 from kernel.llm import StubRunner                            # noqa: E402
-from kernel.nodes import POST_DONE, POST_PENDING             # noqa: E402
+from kernel.nodes import Node, POST_DONE, POST_PENDING      # noqa: E402
 from tests.stub_tree import make_offline                     # noqa: E402
 
 
@@ -135,3 +135,59 @@ class TestRetryExhaustion(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReviewScope(unittest.TestCase):
+    """审核 must_fix 的作用域：第一个 WP 是负责方，别的 WP 不许代劳。"""
+
+    def setUp(self):
+        self.run_dir = Path(tempfile.mkdtemp())
+
+    def _eng(self):
+        eng, _, _ = make_offline(self.run_dir)
+        eng.start(run_id="t")
+        return eng
+
+    def _review(self):
+        return json.dumps({
+            "must_fix": [{
+                "id": "R1",
+                "title": "WP1.2 的 TTL 过期判定必须与 WP1.1 的 key 规则共用同一套 CacheEntry 字段",
+                "where": "src-01.md:10-16",
+            }]
+        }, ensure_ascii=False)
+
+    def test_review_scope_owner_is_first_wp(self):
+        eng = self._eng()
+        eng._set_review(self._review())
+        self.assertEqual(eng.rework_wps, {"WP1"})
+        self.assertEqual(eng.review_scopes[0][1], "WP1.2")
+
+    def test_plan_context_scopes_constraint_and_shows_own_sections(self):
+        eng = self._eng()
+        eng._set_review(self._review())
+        root = eng.tree.root()
+        root.result = {"work_packages": [
+            {"id": "WP1.1", "required_sections": ["字段定义", "key 算法"]},
+            {"id": "WP1.2", "required_sections": ["过期判定", "过期后行为"]},
+        ]}
+        foreign = Node(id="root.c2.0", parent="root", role="规划",
+                       merge={"wp": "WP1.1", "summary": "字段与 key"})
+        owner = Node(id="root.c2.1", parent="root", role="规划",
+                     merge={"wp": "WP1.2", "summary": "TTL 判定"})
+        eng.tree.add(foreign)
+        eng.tree.add(owner)
+
+        ctx_foreign = eng._context(eng.tree, foreign, "plan")
+        ctx_owner = eng._context(eng.tree, owner, "plan")
+
+        self.assertIn("[负责方 WP1.2；不属于你的 WP]", ctx_foreign)
+        self.assertIn("[你负责]", ctx_owner)
+
+        own_foreign = ctx_foreign.split("# 本 WP 的 required_sections")[1].split("# 你要做的")[0]
+        self.assertIn("字段定义", own_foreign)
+        self.assertNotIn("过期判定", own_foreign)
+
+        own_owner = ctx_owner.split("# 本 WP 的 required_sections")[1].split("# 你要做的")[0]
+        self.assertIn("过期判定", own_owner)
+        self.assertNotIn("字段定义", own_owner)

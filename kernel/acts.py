@@ -16,15 +16,16 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from kernel import gates as gates_mod
 from kernel import nodes as nodes_mod
-from kernel.config import Config, ConfigError
+from kernel.config import (BUDGET_OVERRIDABLE, KNOBS, Config, ConfigError)
 from kernel.nodes import Node
 
-__all__ = ["Tree", "ActsError", "SpawnOutcome", "Acts"]
+__all__ = ["Tree", "ActsError", "SpawnOutcome", "Acts", "wbs_of", "wp_of", "covered_wps", "summary_of"]
 
 
 class ActsError(RuntimeError):
@@ -127,6 +128,57 @@ class SpawnOutcome:
                 "clamped": self.clamped}
 
 
+def wbs_of(node: Node) -> List[Dict[str, Any]]:
+    """节点 result 里的工作分解（work_packages）；没有就返回空表。"""
+    res = getattr(node, "result", None)
+    if isinstance(res, dict):
+        wps = res.get("work_packages")
+        if isinstance(wps, list):
+            return [w for w in wps if isinstance(w, dict) and w.get("id")]
+    return []
+
+
+def wp_of(node: Node) -> str:
+    """节点属于哪个工作包：优先 merge.wp，其次 context 里的 ``[WP...]`` 标记。"""
+    merge = getattr(node, "merge", None)
+    if isinstance(merge, dict):
+        wp = merge.get("wp")
+        if wp:
+            return str(wp)
+    ctx = str(getattr(node, "context", "") or "")
+    m = re.search(r"\[\s*(WP[0-9A-Za-z_.-]+)\s*\]", ctx)
+    return m.group(1) if m else ""
+
+
+def summary_of(node: Node) -> str:
+    """子节点的一句话综述：父在 spawn 时写的 summary（merge 字段里）。
+
+    兼容旧节点：没有 summary 时退回验收标准/context 的第一行。
+    """
+    merge = getattr(node, "merge", None)
+    if isinstance(merge, dict):
+        s = str(merge.get("summary") or "").strip()
+        if s:
+            return s
+    for raw in (getattr(node, "验收标准", ""), getattr(node, "context", "")):
+        for line in str(raw or "").splitlines():
+            line = line.strip().lstrip("#-* ").strip()
+            if line:
+                return line[:80]
+    return ""
+
+
+def covered_wps(tree: "Tree", parent: Node) -> Dict[str, List[Node]]:
+    """父的直接子按工作包分组（只认 done 子；用于覆盖闸）。"""
+    out: Dict[str, List[Node]] = {}
+    for ch in tree.children(parent.id):
+        wp = wp_of(ch)
+        if not wp:
+            continue
+        out.setdefault(wp, []).append(ch)
+    return out
+
+
 class Acts:
     """四种 act 的落树处理器。"""
 
@@ -138,8 +190,12 @@ class Acts:
 
     # ── plan ─────────────────────────────────────────────────────────────
     def plan(self, node: Node, payload: Dict[str, Any]) -> None:
-        """plan：把「要点」落到 node.result（下一轮 spawn 照它写子定义）。"""
-        node.result = {"要点": list(payload.get("要点") or [])}
+        """plan：把「要点 + WBS」落到 node.result（下一轮 spawn 照它写子定义）。"""
+        res: Dict[str, Any] = {"要点": list(payload.get("要点") or [])}
+        for k in ("work_packages", "merge_points", "test_plan", "open_questions", "plan_audit"):
+            if payload.get(k) is not None:
+                res[k] = payload[k]
+        node.result = res
 
     # ── spawn ────────────────────────────────────────────────────────────
     def spawn(self, node: Node, payload: Dict[str, Any], tree: Tree, *, batch: int) -> SpawnOutcome:
@@ -165,7 +221,68 @@ class Acts:
             outcome.dropped = dropped
             children = children[:allowed]
 
-        for i, ch in enumerate(children):
+        # ★ WBS 兜底：父没写 wp 时，按「第一个还没被覆盖的工作包」补齐。
+        #   这是形状兜底，不改变父的语义；记账里看得到。
+        known = [str(w.get("id")) for w in wbs_of(node) if w.get("id")]
+        used = set(covered_wps(tree, node).keys())
+        # ★ 2026-10-19：根在 c2 WP1 失败后把 WP1-WP4 整批重派成 c4，WP2-WP4 出现两份。
+        #   这里只拦「已 done 且审核没点名的 WP」；审核点名的 WP 允许重做。
+        done_wps = set()
+        failed_wps: Dict[str, int] = {}
+        for old in tree.children(node.id):
+            ow = wp_of(old)
+            if not ow:
+                continue
+            if getattr(old, "state", "") == "完成":
+                done_wps.add(ow)
+            elif getattr(old, "state", "") == "失败":
+                failed_wps[ow] = failed_wps.get(ow, 0) + 1
+        rework_wps = set(getattr(self, "rework_wps", set()) or set())
+        for i, raw in enumerate(children):
+            ch = dict(raw) if isinstance(raw, dict) else raw
+            if isinstance(ch, dict):
+                role = str(ch.get("role") or "")
+                wp = str(ch.get("wp") or "").strip()
+                if wp and wp not in known and "." in wp:
+                    pref = wp.rsplit(".", 1)[0]
+                    if pref in known:
+                        wp = pref
+                        ch["wp"] = wp
+                if not wp and role in ("规划", "执行", "调研"):
+                    for cand in known:
+                        if cand not in used:
+                            ch["wp"] = cand
+                            used.add(cand)
+                            break
+                elif wp:
+                    used.add(wp)
+                if wp and wp in done_wps and wp not in rework_wps:
+                    self.violations.record(gates_mod.Violation(
+                        "duplicate_wp",
+                        "父 %s 重复派已完成的 %s（未在审核 must_fix 中点名）⇒ 丢弃"
+                        % (node.id, wp)))
+                    outcome.dropped += 1
+                    continue
+                if (wp and failed_wps.get(wp, 0) >= 2
+                        and wp not in rework_wps):
+                    # ★ 2026-10-19：失败节点每次都已内部重试过；再派新节点
+                    #   只会继续吃 nodes_max（smoke3 同一 WP4.1 派了 3 次）。
+                    #   停派，留给收工前的覆盖闸补一篇执行叶子。
+                    self.violations.record(gates_mod.Violation(
+                        "wp_fail_cap",
+                        "父 %s 的 %s 已失败 %d 次 ⇒ 本次不再重派，留覆盖闸补跑"
+                        % (node.id, wp, failed_wps[wp])))
+                    outcome.dropped += 1
+                    continue
+                if known and wp and wp not in known:
+                    # 父的 WBS 里没有这个包，模型自己造了一个（如 c2.3 只规划 WP4.1/4.2，
+                    # 却派了 WP4.3）⇒ 丢弃，否则它会成为报告里的孤儿/失败项。
+                    self.violations.record(gates_mod.Violation(
+                        "wp_domain",
+                        "父 %s 的 WBS 没有 %s ⇒ 丢弃子定义（防止自创包）"
+                        % (node.id, wp)))
+                    outcome.dropped += 1
+                    continue
             child = self._build_child(node, ch, batch=batch, idx=i)
             if not tree.add(child):
                 # 极端竞态兜底（正常已被 ④ 拦住）
@@ -176,36 +293,166 @@ class Acts:
             outcome.created.append(child.id)
         return outcome
 
+    # ★ 2026-10-18 18:25：「合法取值域从来没进过 prompt」（79 号文档根因 C 的同一形状）。
+    #   现场：根 spawn 给出 `"overrides": {"act": "write", "target": "...", "max_tokens": 4096}`，
+    #   `Config.apply_overrides` 只认 ctx_budget / think_budget / out_budget ⇒ 抛错
+    #   ⇒ 整轮 spawn 判「形状不合」⇒ 同一 prompt 重试必然复现。
+    #   取值域必须同时出现在两处：① 这里做**过滤**（未知键丢弃并记账，不整轮作废）；
+    #   ② kernel/prompts.py 的 spawn 契约里写**可取的值**（让模型第一次就写对）。
+    _OVERRIDE_KEYS = ("ctx_budget", "think_budget", "out_budget")
+    _JUDGE_KEYS = ("json_keys", "chars_min", "chars_max")
+    # 叶子契约的键（76 §3.3 leaf）—— 父写的 json_keys 只能从这里取。
+    # 现场：根给执行子写了 module_map/interface_contract/... 这些**正文小标题**，
+    # 而叶子回吐的是 {reply,未决,doc}；judge 一判就「缺 json_keys」，重试三次必败。
+    _LEAF_CONTRACT_KEYS = ("reply", "未决", "doc", "edits")
+
+    def _sanitize_child(self, parent: Node, ch: Dict[str, Any]) -> tuple:
+        overrides = ch.get("overrides")
+        if isinstance(overrides, dict):
+            # ① 想授予**能力**（thinking / may_spawn / max_rounds …）⇒ 仍然硬拒：
+            #    这是设计红线，不能被「容错」顺手放开。
+            ability = [k for k in overrides
+                       if k in KNOBS and k not in BUDGET_OVERRIDABLE]
+            if ability:
+                raise ActsError(
+                    "子定义 overrides 想授予能力 %s（父 %s）—— 只允许放宽 %s"
+                    % (ability, parent.id, list(BUDGET_OVERRIDABLE)))
+            # ② 模型自创的**域外键**（act / target / max_tokens …）⇒ 丢弃并记账，
+            #    不整轮作废（现场：根 spawn 就是这么把整棵树打断的）。
+            weird = [k for k in overrides if k not in KNOBS]
+            if weird:
+                self.violations.record(gates_mod.Violation(
+                    "overrides_domain",
+                    "父 %s 给的 overrides 含域外键 %s ⇒ 已丢弃" % (parent.id, weird)))
+            overrides = {k: v for k, v in overrides.items()
+                         if k in BUDGET_OVERRIDABLE} or None
+        elif overrides is not None:
+            overrides = None
+        judge = ch.get("judge")
+        if isinstance(judge, dict):
+            bad = [k for k in judge if k not in self._JUDGE_KEYS]
+            if bad:
+                self.violations.record(gates_mod.Violation(
+                    "judge_domain",
+                    "父 %s 给的 judge 含非法键 %s ⇒ 已丢弃（只允许 %s）"
+                    % (parent.id, bad, list(self._JUDGE_KEYS))))
+            judge = {k: v for k, v in judge.items() if k in self._JUDGE_KEYS}
+            # chars_max 是「正文长度」的意图；判据实际量的是**整段 JSON 回吐**
+            # （reply/未决/doc 外壳 + 转义），比 doc 本身多 1~2K 字。加 2000 字余量，
+            # 避免合法长文被外壳撑爆。chars_min 不调（外壳只会让它更容易过，不会误杀）。
+            cmax = judge.get("chars_max")
+            if isinstance(cmax, int) and not isinstance(cmax, bool):
+                judge["chars_max"] = cmax + 2000
+            # 叶子契约键域：非写角色没有 doc/edits。
+            allowed = set(self._LEAF_CONTRACT_KEYS)
+            role = str(ch.get("role") or "")
+            try:
+                if not bool(self.config.get(role).knobs.get("may_write")):
+                    allowed -= {"doc", "edits"}
+            except Exception:                                   # noqa: BLE001
+                pass
+            jk = judge.get("json_keys")
+            if isinstance(jk, list):
+                bad = [k for k in jk if k not in allowed]
+                if bad:
+                    self.violations.record(gates_mod.Violation(
+                        "judge_contract_domain",
+                        "父 %s 的 judge.json_keys 含叶子契约之外的键 %s ⇒ 已丢弃"
+                        "（只允许 %s；要卡正文长度用 chars_min/chars_max）"
+                        % (parent.id, bad, list(allowed))))
+                jk = [k for k in jk if k in allowed]
+                if jk:
+                    judge["json_keys"] = jk
+                else:
+                    judge.pop("json_keys", None)
+        else:
+            judge = {}
+        return overrides, judge
+
     def _build_child(self, parent: Node, ch: Dict[str, Any], *, batch: int, idx: int) -> Node:
         role = str(ch.get("role") or "")
         if role not in self.config.roles:
             raise ActsError("子定义 role 未声明：%r（父 %s）" % (role, parent.id))
-        overrides = ch.get("overrides")
+        # ★ 2026-10-18 18:50：禁止「决策 → 决策/规划」的父型链。
+        #   现场：规划 → 决策 → 决策 → 决策 …，每层 6~16 秒、只 spawn 不产出，
+        #   9 个节点里没有一篇正文，再跑就会撞 nodes_max / max_beats。
+        #   决策的职责是「往回收」；它的子只能是能产出的叶子（执行/调研/审计）。
+        # ★ 2026-10-18 18:55：非根父**只能拉叶子**（执行/调研/审计）。
+        #   现场：规划 → 决策 → 决策 → 决策 … 连了 5 层，每层只 spawn 不产出，
+        #   12 个节点里没有一篇新正文。76 设计里「树深 3 层」是软建议，
+        #   但本地 27B 在「父拉父」的自由度下必然递归；先收紧到 3 层（根→规划→执行）。
+        if parent.role != "根" and role in ("决策", "规划"):
+            raise ActsError(
+                "非根父（%s, role=%s）不得再拉父型子 %r —— 只能拉执行/调研/审计"
+                % (parent.id, parent.role, role))
+        overrides, judge = self._sanitize_child(parent, ch)
         if overrides is not None:
             # overrides 只能放宽预算（能力不可授予）—— 非法直接抛
             try:
                 self.config.apply_overrides(role, overrides)
             except ConfigError as exc:
                 raise ActsError("子定义 overrides 非法（父 %s）：%s" % (parent.id, exc)) from exc
+        wp = str(ch.get("wp") or "").strip()
+        summary = str(ch.get("summary") or "").strip()
+        context = str(ch.get("context") or "")
+        if wp:
+            context = "# 工作包 [%s]\n%s" % (wp, context)
+            # ★ 2026-10-20 两段式规划：把该包的 decisions / section_questions / contracts
+            #   确定性地带进子 context —— 不依赖父模型在 spawn 时“记得抄”。
+            try:
+                for _w in wbs_of(parent):
+                    if str(_w.get("id")) != wp:
+                        continue
+                    _bits = []
+                    _dec = _w.get("decisions")
+                    if isinstance(_dec, list) and _dec:
+                        _bits.append("# 已拍定的设计取舍（decisions）\n"
+                                     + "\n".join("- %s" % x for x in _dec))
+                    _sq = _w.get("section_questions")
+                    if isinstance(_sq, dict) and _sq:
+                        _bits.append("# 每节必须先回答的细节问题\n"
+                                     + "\n".join("- %s：%s" % (k, v) for k, v in _sq.items()))
+                    _ct = _w.get("contracts")
+                    if isinstance(_ct, list) and _ct:
+                        _bits.append("# 共享契约（contracts）\n"
+                                     + "\n".join("- %s" % x for x in _ct))
+                    if _bits:
+                        context = "\n\n".join(_bits) + "\n\n" + context
+                    break
+            except Exception:  # noqa: BLE001 — 只做增量，不许影响建子
+                pass
         child_id = "%s.c%d.%d" % (parent.id, int(batch), int(idx))
         child = nodes_mod.new_node(
             child_id,
             parent=parent.id,
             role=role,
-            context=str(ch.get("context") or ""),
-            judge=dict(ch.get("judge") or {}),
+            context=context,
+            judge=judge,
             验收标准=str(ch.get("验收标准") or ""),
             auth=str(ch.get("auth") or ""),
             role_prompt=self.config.get(role).role_prompt,
             batch=int(batch),
         )
         child.overrides = overrides
+        child.merge = ({"wp": wp, "summary": summary} if wp
+                       else ({"summary": summary} if summary else None))
         return child
 
     # ── merge ────────────────────────────────────────────────────────────
     def merge(self, node: Node, payload: Dict[str, Any]) -> str:
-        """merge：存下决策 JSON，返回「去向」（再派 / 切分 / 收束）。"""
+        """merge：存下决策 JSON，返回「去向」（再派 / 切分 / 收束）。
+
+        ★ WBS 是这一层唯一的分包真源，merge 不能把它冲掉 —— 否则下一轮
+        spawn/覆盖闸就看不到工作包了。
+        """
+        keep = {}
+        res = node.result
+        if isinstance(res, dict):
+            for k in ("work_packages", "merge_points", "test_plan", "open_questions", "plan_audit"):
+                if k in res:
+                    keep[k] = res[k]
         node.result = dict(payload)
+        node.result.update(keep)
         return str(payload.get("去向") or "")
 
     # ── leaf ─────────────────────────────────────────────────────────────

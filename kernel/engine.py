@@ -28,6 +28,8 @@ r1 plan ──► r2 spawn ──► [子执行] ──► r3 merge ──┬─
 from __future__ import annotations
 
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,7 +39,7 @@ from kernel import gates as gates_mod
 from kernel import judge as judge_mod
 from kernel import nodes as nodes_mod
 from kernel import prompts as prompts_mod
-from kernel.acts import Acts, Tree
+from kernel.acts import Acts, Tree, summary_of, wbs_of, wp_of
 from kernel.audit import Audit
 from kernel.config import Config
 from kernel.judge import EXIT_DONE, EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT
@@ -96,6 +98,10 @@ class Engine:
         self.rescue = rescue or TreeRescue(self.store)
         self.recover = recover or Recover(self.store)
         self.acts = Acts(config, self.store)
+        self.acts.rework_wps = set()
+        self.review_constraints: List[str] = []
+        self.review_scopes: List[tuple] = []
+        self.rework_wps: set = set()
         self.land = Land(self.store)
         self.report = Report(self.store)
         self.produces_rel = produces_rel
@@ -114,6 +120,8 @@ class Engine:
             loaded = Tree.from_state(self.store.load_state())
             if loaded.nodes:
                 self.tree = loaded
+                r = loaded.root()
+                self._set_review(r.context if r is not None else "")
                 return loaded
         tree = Tree(run_id=run_id or "run", root_id="root", nodes_max=self.nodes_max)
         ctx = input_text or ""
@@ -124,6 +132,7 @@ class Engine:
             role_prompt=self.config.get("根").role_prompt, batch=0)
         tree.add(root)
         self.tree = tree
+        self._set_review(ctx)
         self.store.save_state(tree.to_state())
         return tree
 
@@ -133,7 +142,66 @@ class Engine:
         self.tree = Tree.from_state(st)
         if not self.tree.nodes:
             raise EngineError("state.json 里没有节点，无法 resume")
+        root = self.tree.root()
+        self._set_review(root.context if root is not None else "")
         return self.tree
+
+    # ── 上一轮审核/仲裁的 must_fix → 全局约束 + 允许重做的 WP ----------
+    def _set_review(self, text: str) -> None:
+        self.review_constraints = self._extract_review_constraints(text)
+        wps = set()
+        self.review_scopes = []
+        for c in self.review_constraints:
+            title = c.split("｜", 2)[-1] if "｜" in c else c
+            refs = re.findall(r"WP\d+(?:\.\d+)*", title)
+            # 约定：条目里**第一个** WP 引用是负责方
+            #（如「WP1.2 的 TTL 必须与 WP1.1 共用字段」⇒ 负责方 WP1.2，
+            #  WP1.1 只是被引用，不需要为这条修正新增工作包）。
+            owner = refs[0] if refs else ""
+            self.review_scopes.append((c, owner))
+            for m in refs:
+                wps.add(m.split(".")[0])
+        self.rework_wps = wps
+        self.acts.rework_wps = wps
+
+    @staticmethod
+    def _extract_review_constraints(text: str) -> List[str]:
+        """从树输入里抠出 review-*.json 的 must_fix（顶层 JSON；不碰 Markdown）。"""
+        raw = text or ""
+        dec = json.JSONDecoder()
+        out: List[str] = []
+        i = 0
+        while i < len(raw):
+            m = raw.find("{", i)
+            if m < 0:
+                break
+            try:
+                obj, end = dec.raw_decode(raw[m:])
+            except json.JSONDecodeError:
+                i = m + 1
+                continue
+            if isinstance(obj, dict):
+                mf = obj.get("must_fix")
+                if isinstance(mf, list):
+                    for it in mf:
+                        if isinstance(it, dict):
+                            out.append("%s｜%s｜%s" % (
+                                it.get("id") or "?", it.get("where") or "-",
+                                str(it.get("title") or "")[:240]))
+                acts = obj.get("actions")
+                if isinstance(acts, list) and not mf:
+                    for it in acts:
+                        if isinstance(it, dict):
+                            out.append("%s｜%s｜%s" % (
+                                it.get("id") or "?", it.get("where") or "-",
+                                str(it.get("title") or "")[:240]))
+            i = m + max(1, end)
+        # 去重、限量（叶子 prompt 别被它顶爆）
+        seen = set(); uniq = []
+        for x in out:
+            if x not in seen:
+                seen.add(x); uniq.append(x)
+        return uniq[:20]
 
     # ── 主循环 ───────────────────────────────────────────────────────────
     def run(self) -> int:
@@ -163,6 +231,10 @@ class Engine:
                 if wall_hit:
                     print("    ⏸ 撞墙（步数上限 %d），如实报未走完" % self.max_beats)
                 break
+        # ★ 覆盖闸：root 收束后，WBS 里仍然没有叶子正文的工作包，
+        #   由驱动器补一个 role=执行 的 repair 叶子并跑完（不替模型写正文）。
+        #   这一步只补「没人写」的包，不改任何已有产物。
+        self._repair_coverage(tree)
         return self._finalize(tree, wall_hit=wall_hit)
 
     # ── resume：只重跑未终态 / 失败节点 ──────────────────────────────────
@@ -228,6 +300,11 @@ class Engine:
                 return
             if not self._run_act(tree, node, "spawn"):
                 return
+            # ★ spawn 产出 0 个子（nodes_max 截断 / 契约过滤）时不能进「等子节点」——
+            #   那会永远等下去。驱动器直接强制收束（79 号：驱动器可以强制 merge）。
+            if self._current_batch(tree.children(node.id)) is None:
+                self._force_close(tree, node, "spawn 未产出子节点（nodes_max 或契约过滤）")
+                return
             nodes_mod.transition(node, POST_WAITING)
             self._maybe_attach_audit(tree, node)
             return
@@ -240,6 +317,9 @@ class Engine:
                 self._force_close(tree, node, "max_rounds 到数，强制收束")
                 return
             if not self._run_act(tree, node, "spawn"):
+                return
+            if self._current_batch(tree.children(node.id)) is None:
+                self._force_close(tree, node, "再派 spawn 未产出子节点（nodes_max 或契约过滤）")
                 return
             nodes_mod.transition(node, POST_WAITING)
             self._maybe_attach_audit(tree, node)
@@ -260,7 +340,11 @@ class Engine:
         envs = 0
         last_why = ""
         while True:
-            res = self._attempt(tree, node, act)
+            # ★ 2026-10-18：重试必须带**上一轮为什么不算数**。79 号文档的根因 A：
+            #   同 prompt 同 temperature 重试 = 同一个问题问三遍，输出逐字相同。
+            #   现场：root.c2.2 连续两次 2848 字 < chars_min 3000。
+            res = self._attempt(tree, node, act,
+                                retry_why=(last_why if (reworks + envs) else ""))
             if res["ok"]:
                 return True
             last_why = res["why"]
@@ -275,7 +359,8 @@ class Engine:
         self._fail_node(tree, node, "%s 重试超上限：%s" % (act, last_why))
         return False
 
-    def _attempt(self, tree: Tree, node: Node, act: str) -> Dict[str, Any]:
+    def _attempt(self, tree: Tree, node: Node, act: str,
+                 retry_why: str = "") -> Dict[str, Any]:
         """一次模型调用 + parse + 契约 + 机械判据 + 落树（不推进状态）。"""
         role = self.config.get(node.role)
         eff = self.config.effective(node.role, act) if role.may_spawn \
@@ -284,6 +369,10 @@ class Engine:
 
         role_prompt = self._read_role_prompt(node)
         context = self._context(tree, node, act)
+        if retry_why:
+            # 把机械判据的拒因放在最前面：模型必须先看到「上一轮差在哪」。
+            context = ("# 上一轮为什么不算数（必须针对性修正）\n"
+                       + str(retry_why)[:800] + "\n\n" + context)
         prompt = prompts_mod.assemble(role_prompt, context, act, ctx_budget=ctx_budget)
 
         judge_spec = self._judge_for(node, act)
@@ -310,6 +399,7 @@ class Engine:
 
         # ② 形状：parse + 契约
         payload = self._parse(result.text)
+        payload = self._normalize_payload(tree, node, act, payload)
         cr = contract_mod.check(act, payload, may_spawn=role.may_spawn)
         if not cr.ok:
             self._record_round(node, act, seconds, len(result.text), EXIT_SHAPE)
@@ -317,9 +407,13 @@ class Engine:
                     "why": "；".join(cr.violations)[:300]}
 
         # ③ 内容：机械判据
-        if not result.judge_ok and result.exit_class == EXIT_JUDGE:
-            self._record_round(node, act, seconds, len(result.text), EXIT_JUDGE)
-            return {"ok": False, "kind": EXIT_JUDGE, "why": result.judge_why}
+        #   ★ 2026-10-18：旧实现只在 exit_class == EXIT_JUDGE 时才拦；本地判据返回
+        #     「形状不合」（例如 json_keys 缺失）时被**静默放行**，叶子照样落盘。
+        #     现在任何 judge_ok=False 都算这一轮不算数。
+        if not result.judge_ok:
+            kind = result.exit_class or EXIT_JUDGE
+            self._record_round(node, act, seconds, len(result.text), kind)
+            return {"ok": False, "kind": kind, "why": result.judge_why}
 
         # ④ 落树
         try:
@@ -327,6 +421,16 @@ class Engine:
         except Exception as exc:  # noqa: BLE001 — 落树失败按形状不合
             self._record_round(node, act, seconds, len(result.text), EXIT_SHAPE)
             return {"ok": False, "kind": EXIT_SHAPE, "why": str(exc)[:300]}
+
+        # ④b 两段式规划：根 plan 落树后再跑一次「覆盖/职责审计 + 决策/细节问题」补丁。
+        #     它是增量：审计失败只记账，stage-1 的 WBS 仍然有效。
+        if act == "plan":
+            try:
+                self._plan_audit(tree, node)
+            except Exception as exc:  # noqa: BLE001 — 审计不许拖垮 plan
+                self.store.append_jsonl("violations.jsonl", {
+                    "event": "plan_audit_crash", "node": node.id,
+                    "why": str(exc)[:300]})
 
         # ⑤ 收束终审（merge 收束 ⇒ 补跑全量终审；有 blocker ⇒ 该轮作废）
         if act == "merge" and str((node.result or {}).get("去向") or "") == "收束":
@@ -369,6 +473,141 @@ class Engine:
         else:
             self.acts.leaf(node, payload)
 
+    # ── 两段式规划 · 第二段：覆盖/职责审计（只出补丁）────────────────────
+    def _plan_audit_enabled(self, node: Node) -> bool:
+        """第二段是否开跑：默认只给根；ORCH_PLAN_AUDIT=all 给所有父；off 关。"""
+        mode = str(os.environ.get("ORCH_PLAN_AUDIT", "1")).strip().lower()
+        if mode in ("0", "off", "false", "no", "none"):
+            return False
+        if mode != "all" and node.role != "根":
+            return False
+        # 离线桩的 responder 只会四种固定形状，跑不通审计；单独测审计时显式 FORCE=1。
+        if (type(getattr(self.gateway, "runner", None)).__name__ == "StubRunner"
+                and str(os.environ.get("ORCH_PLAN_AUDIT_FORCE", "")).strip().lower()
+                not in ("1", "true", "yes", "on")):
+            return False
+        return True
+
+    def _plan_audit(self, tree: Tree, node: Node) -> None:
+        """plan 落树后的第二次调用：覆盖/重叠审计 + 每包 decisions + 每节 detail_question。
+
+        只接受**补丁**（patches[]），不重写整份 plan；审计失败只记账，不改变 plan 的成败。
+        """
+        if not self._plan_audit_enabled(node):
+            return
+        res = node.result if isinstance(node.result, dict) else {}
+        wps = [w for w in (res.get("work_packages") or []) if isinstance(w, dict)]
+        if len(wps) < 2 or res.get("plan_audit"):
+            return
+        brief = []
+        for w in wps:
+            brief.append({k: w.get(k) for k in (
+                "id", "title", "covers", "required_sections", "acceptance",
+                "contracts", "depends_on", "integration_check", "failure_modes")
+                if w.get(k) is not None})
+        ctx_chars = int(os.environ.get("ORCH_PLAN_AUDIT_CTX_CHARS", "20000"))
+        upstream = (node.context or "")[:ctx_chars]
+        prompt = (
+            "# 你要做的（覆盖与职责审计；一次完成，不要调用任何工具）\n"
+            "下面是已经产出的 WBS 与上游材料。只做审计并输出**补丁**，不要重写整份 plan。\n\n"
+            "1. 覆盖审计：阶段 3/4/5/6/7 是否都有人负责？上游的每个子问题是否至少落在一个包里？\n"
+            "2. 职责审计：是否有两包在写同一件事（重叠）？是否有包在凑数（删掉不影响覆盖）？\n"
+            "3. 每个包给 2 条 decisions：已经拍定的设计取舍（一句话一条，具体、可执行）。\n"
+            "4. 每节给 1 个 detail_question：执行叶子写这一节前必须先回答的具体问题。\n"
+            "5. 只更新受影响的包；没变化的包不要出现在 patches 里。\n\n"
+            "# 输出（只输出这个 JSON，不要围栏、不要解释）\n"
+            '{"coverage": {"missing": [{"what": "…", "why": "…"}], '
+            '"overlaps": [{"wps": ["WP1", "WP3"], "why": "…", "建议": "…"}]},\n'
+            ' "patches": [{"id": "WP1", "decisions": ["…", "…"], '
+            '"section_questions": {"小节名": "问题"}, "add_sections": ["…"], '
+            '"contracts_add": ["…"], "integration_check": "…", "failure_modes_add": ["…"]}],\n'
+            ' "open_questions": ["…"]}\n\n'
+            "# 已产出的 WBS\n"
+            + json.dumps(brief, ensure_ascii=False, indent=1)
+            + "\n\n# 上游材料（节选）\n" + upstream
+        )
+        tree.beat += 1
+        t0 = monotonic()
+        try:
+            result = self.gateway.call(
+                node.role, "plan", prompt,
+                judge={"json_keys": ["patches"]}, node_id=node.id + "#audit",
+                run_id=tree.run_id, beat=tree.beat,
+                session_id=session_id(tree.run_id, node.id + "#audit"),
+                workdir=str(self.store.run_dir),
+                tags={"run_id": tree.run_id, "node_id": node.id,
+                      "act": "plan_audit", "role": node.role},
+                # ★ 2026-10-20：第二段只出补丁，关思考 + 6000 输出。
+                #   实测 thinking medium + 16K 输出会撞 LLAAT 900s 上限（plan-probe 第一次）。
+                thinking_override=os.environ.get("ORCH_PLAN_AUDIT_THINKING") or "off",
+                max_tokens_override=int(os.environ.get("ORCH_PLAN_AUDIT_MAX_TOKENS") or "6000"))
+        except Exception as exc:  # noqa: BLE001
+            self._record_round(node, "plan_audit", monotonic() - t0, 0, EXIT_ENV)
+            self.store.append_jsonl("violations.jsonl", {
+                "event": "plan_audit_call_failed", "node": node.id,
+                "why": str(exc)[:300]})
+            return
+        seconds = float((result.usage or {}).get("seconds") or (monotonic() - t0))
+        if not result.judge_ok:
+            self._record_round(node, "plan_audit", seconds, len(result.text or ""),
+                               result.exit_class or EXIT_JUDGE)
+            self.store.append_jsonl("violations.jsonl", {
+                "event": "plan_audit_failed", "node": node.id,
+                "why": (result.judge_why or "")[:300]})
+            return
+        obj = self._parse(result.text)
+        if not isinstance(obj, dict) or not isinstance(obj.get("patches"), list):
+            self._record_round(node, "plan_audit", seconds, len(result.text or ""), EXIT_SHAPE)
+            self.store.append_jsonl("violations.jsonl", {
+                "event": "plan_audit_shape", "node": node.id,
+                "why": "audit 回吐不是带 patches[] 的对象"})
+            return
+        by_id = {str(w.get("id")): w for w in wps if w.get("id")}
+        applied: List[str] = []
+        for p in obj.get("patches") or []:
+            if not isinstance(p, dict):
+                continue
+            wid = str(p.get("id") or "")
+            w = by_id.get(wid)
+            if w is None:
+                self.store.append_jsonl("violations.jsonl", {
+                    "event": "plan_audit_unknown_wp", "node": node.id, "wp": wid})
+                continue
+            dec = p.get("decisions")
+            if isinstance(dec, list) and dec:
+                w["decisions"] = [str(x) for x in dec][:2]
+            sq = p.get("section_questions")
+            if isinstance(sq, dict) and sq:
+                w["section_questions"] = {str(k): str(v) for k, v in sq.items()}
+            for src_key, dst_key in (("add_sections", "required_sections"),
+                                     ("contracts_add", "contracts"),
+                                     ("failure_modes_add", "failure_modes")):
+                vals = p.get(src_key)
+                if not isinstance(vals, list) or not vals:
+                    continue
+                cur = w.get(dst_key)
+                if not isinstance(cur, list):
+                    cur = []
+                for v in vals:
+                    sv = str(v)
+                    if sv and sv not in cur:
+                        cur.append(sv)
+                w[dst_key] = cur
+            ic = p.get("integration_check")
+            if isinstance(ic, str) and ic.strip():
+                w["integration_check"] = ic.strip()
+            applied.append(wid)
+        cov = obj.get("coverage") if isinstance(obj.get("coverage"), dict) else {}
+        oq = obj.get("open_questions") if isinstance(obj.get("open_questions"), list) else []
+        res["work_packages"] = wps
+        res["plan_audit"] = {"coverage": cov, "open_questions": oq,
+                             "applied": applied, "seconds": round(seconds, 3)}
+        self._record_round(node, "plan_audit", seconds, len(result.text or ""), EXIT_DONE)
+        self.store.append_jsonl("plan-audit.jsonl", {
+            "node": node.id, "applied": applied, "coverage": cov,
+            "open_questions": oq, "seconds": round(seconds, 3)})
+        self._heartbeat(tree)
+
     def _fail_node(self, tree: Tree, node: Node, why: str) -> None:
         """把一个节点标失败（失败 = 终态，不消失；父收拢时以机械模板出现）。"""
         if node.state == POST_RUNNING:
@@ -385,7 +624,13 @@ class Engine:
 
     def _force_close(self, tree: Tree, node: Node, why: str) -> None:
         """驱动器强制收束（打日志，不静默）。"""
+        keep = {}
+        if isinstance(node.result, dict):
+            for k in ("work_packages", "merge_points", "test_plan", "open_questions", "plan_audit"):
+                if k in node.result:
+                    keep[k] = node.result[k]
         node.result = dict(node.result or {})
+        node.result.update(keep)
         node.result["_forced"] = why
         node.result.setdefault("去向", "收束")
         node.result.setdefault("uncovered", [])
@@ -453,17 +698,86 @@ class Engine:
         return ""
 
     def _context(self, tree: Tree, node: Node, act: str) -> str:
-        """按 act 造该轮的 context（上游 / 已想好的要点 / 本批子回话）。"""
+        """按 act 造该轮的 context（上游 / 已想好的要点 / 本批子回话 / WBS 覆盖）。"""
         lines: List[str] = []
+        if self.review_constraints:
+            own = wp_of(node) if node is not None else ""
+            items: List[str] = []
+            for c, owner in getattr(self, "review_scopes", []) or []:
+                if not owner:
+                    items.append("- " + c)
+                elif not own:
+                    items.append("- [负责方 %s] %s" % (owner, c))
+                elif own == owner or own.startswith(owner + "."):
+                    items.append("- [你负责] " + c)
+                else:
+                    items.append("- [负责方 %s；不属于你的 WP] %s" % (owner, c))
+            if len(items) != len(self.review_constraints):
+                items = ["- " + x for x in self.review_constraints]
+            lines.append(
+                "# 全局必须修正（上一轮审核/仲裁）\n"
+                + "\n".join(items)
+                + "\n落实纪律：修正只改你负责范围内的写法与口径，**不新增工作包**；"
+                  "标了「不属于你的 WP」的条目不要代劳、不要为它新建子包，"
+                  "只在自己的引用处保持同一口径。")
         if act == "plan":
             lines.append("# 上游输入\n" + (node.context or "（无）"))
-            lines.append("# 你要做的\n读上游全量 ⇒ 出「这一层要哪几块 + 每块一句话」。")
+            if node.role == "根":
+                lines.append(
+                    "# 你要做的（一次完成，不要调用任何工具）\n"
+                    "1. 先在思考中列出 16 个必须独立设计的子问题（**不要输出**）。\n"
+                    "2. 输出 8~10 个工作包；每个包 4~5 个 required_sections。\n"
+                    "   每包必须有：contracts（共享字段/接口/不变量）、depends_on（依赖的 WP id）、\n"
+                    "   integration_check（怎么验集成）、failure_modes（会怎么失败）。\n"
+                    "3. covers 合起来必须覆盖阶段 3、4、5、6、7（写字符串 \"3\"…\"7\"）。\n"
+                    "4. 自检：有没有未覆盖的子问题？有没有职责重叠？有没有为凑数拆包？修正后再输出。\n"
+                    "5. 只输出 plan JSON；字符串紧凑。要点[] 与 work_packages 一一对应，每条一句话。\n"
+                    "不要在这里写正文；正文由后面的执行叶子写。")
+            else:
+                own_wp = wp_of(node)
+                own_sections: List[str] = []
+                parent = tree.get(node.parent) if node.parent else None
+                if parent is not None and own_wp:
+                    for w in wbs_of(parent):
+                        if str(w.get("id")) == own_wp:
+                            own_sections = [str(x) for x in (w.get("required_sections") or [])]
+                            break
+                if own_sections:
+                    lines.append(
+                        "# 本 WP 的 required_sections（你的子包只能覆盖这些小节）\n"
+                        + "\n".join("- " + x for x in own_sections))
+                lines.append(
+                    "# 你要做的\n"
+                    "你的落点是一个工作包；把它拆成 2~3 个可独立写的子节。\n"
+                    "★ 子包必须逐条落在上面的 required_sections 内；**不得**把别的 WP 的职责"
+                    "收进来（自检：某个子节如果是别的包的 required_sections，就不要建它），"
+                    "也不得为落实全局修正另立子包——修正只改写法与口径，不产生新工作包。\n"
+                    "给 work_packages（子包 id 用 WPx.y，仍要 required_sections / acceptance）"
+                    "和 要点[]；不要写正文。")
         elif act == "spawn":
             plan_res = node.result or {}
             points = plan_res.get("要点") if isinstance(plan_res, dict) else None
             lines.append("# 已想好的要点\n" + json.dumps(points or [], ensure_ascii=False))
-            lines.append("# 你要做的\n照要点写成 1~%d 个完整子定义。"
-                         % self.config.get(node.role).knobs.get("max_children_per_round", 3))
+            wps = wbs_of(node)
+            if wps:
+                lines.append("# 本层 WBS（必须逐包派人）\n"
+                             + json.dumps(wps, ensure_ascii=False, indent=2))
+                cov = self._coverage_summary(tree, node)
+                lines.append("# 当前覆盖\n" + json.dumps(cov, ensure_ascii=False, indent=2))
+                lines.append(
+                    "# 你要做的\n"
+                    "为每个**未覆盖**的工作包派一个子；子定义必须带 `wp` = 该包 id。\n"
+                    "复杂包（required_sections ≥ 3 或要拆子节）用 role=规划；"
+                    "单节包用 role=执行；只取证用 role=调研。\n"
+                    "每轮最多 %d 个；不要派 role=决策，不要派「根」。\n"
+                    "子 context 里写清：该包标题、required_sections、acceptance、source_refs；\n"
+                    "还要带上该包的 decisions / section_questions / contracts（第二段规划已给，没有就省略）。\n"
+                    "★ 每个子定义必须写 summary（20~60 字）：读者只看这一句就知道它具体干什么；"
+                    "不许写“完成设计/补全细节”这类空话。"
+                    % self.config.get(node.role).knobs.get("max_children_per_round", 3))
+            else:
+                lines.append("# 你要做的\n照要点写成 1~%d 个完整子定义。"
+                             % self.config.get(node.role).knobs.get("max_children_per_round", 3))
         elif act == "merge":
             children = tree.children(node.id)
             batch = self._current_batch(children)
@@ -471,18 +785,203 @@ class Engine:
                            if batch is not None else [])
             lines.append("# 本批子回话（reply / 未决 / 机械结论）")
             for ch in batch_nodes:
-                lines.append("- %s[role=%s, state=%s, judge_ok=%s]\n   reply: %s\n   未决: %s"
-                             % (ch.id, ch.role, ch.state, ch.judge_ok,
+                lines.append("- %s[role=%s, wp=%s, summary=%s, state=%s, judge_ok=%s]\n   reply: %s\n   未决: %s"
+                             % (ch.id, ch.role, wp_of(ch) or "-",
+                                summary_of(ch) or "-", ch.state, ch.judge_ok,
                                 ch.reply or "（无）",
                                 json.dumps(ch.未决 or [], ensure_ascii=False)))
+            if wbs_of(node):
+                cov = self._coverage_summary(tree, node)
+                lines.append("# WBS 覆盖（代码算的，不是猜的）\n"
+                             + json.dumps(cov, ensure_ascii=False, indent=2))
+                lines.append(
+                    "# 你要做的\n"
+                    "三选一（再派 / 切分 / 收束）。**只有**每个 work_package 都有子、"
+                    "且至少一篇执行/调研叶子正文，阶段 3–7 全覆盖，才允许 去向=收束；\n"
+                    "否则 去向=再派，下一批要点里写缺的 WP / 缺的阶段；"
+                    "某个子没做透就 去向=切分 + 切分目标。\n"
+                    "收束时 uncovered 必须如实列出仍未解的项（没有就 []）。")
             if node.round + 1 >= self.config.get(node.role).max_rounds:
                 lines.append("# ★ 已到轮数上限，驱动器要求你【收束】。")
-            lines.append("# 你要做的\n读本批每个子 ⇒ 三选一（再派 / 切分 / 收束）。")
+            if not wbs_of(node):
+                lines.append("# 你要做的\n读本批每个子 ⇒ 三选一（再派 / 切分 / 收束）。")
         else:  # leaf
+            wp = wp_of(node)
+            if wp:
+                lines.append("# 你的工作包\n" + wp)
             lines.append("# 落点（context）\n" + (node.context or "（无）"))
             lines.append("# 授权区间（auth）\n" + (node.auth or "（无）"))
-            lines.append("# 你要做的\n按上述产出 reply / 未决（may_write 时可带 doc）。")
+            lines.append("# 你要做的\n按上述产出 reply / 未决（may_write 时可带 doc）。"
+                         "正文要覆盖工作包 required_sections 的每一节。")
         return "\n\n".join(lines)
+
+    def _descendants(self, tree: Tree, node_id: str) -> List[Node]:
+        out: List[Node] = []
+        stack = [node_id]
+        while stack:
+            cur = stack.pop()
+            for ch in tree.children(cur):
+                out.append(ch)
+                stack.append(ch.id)
+        return out
+
+    def _coverage_summary(self, tree: Tree, parent: Node) -> Dict[str, Any]:
+        """按代码算 WBS 覆盖：每个包有没有子、有没有叶子正文、阶段是否齐。"""
+        wps = wbs_of(parent)
+        rows: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        stages: List[str] = []
+        for wp in wps:
+            wid = str(wp.get("id") or "")
+            if not wid:
+                continue
+            direct = [ch for ch in tree.children(parent.id) if wp_of(ch) == wid]
+            nodes = list(direct)
+            for ch in direct:
+                nodes.extend(self._descendants(tree, ch.id))
+            docs = 0
+            for n in nodes:
+                if n.role not in ("执行", "调研"):
+                    continue
+                # 失败节点的 result 是机械模板（{"失败":...}），不是正文；
+                # 不能拿它冒充叶子正文，否则覆盖闸会漏补。
+                if getattr(n, "state", "") == "失败":
+                    continue
+                txt = ""
+                try:
+                    txt = self.store.read_doc(n.id) or ""
+                except Exception:
+                    txt = ""
+                if not txt:
+                    txt = self.land.node_text(n)
+                if txt and len(txt.strip()) >= 200:
+                    docs += 1
+            covered = bool(direct) and docs > 0
+            if not covered:
+                missing.append(wid)
+            for s in (wp.get("covers") or []):
+                stages.append(str(s))
+            rows.append({"id": wid, "title": wp.get("title", ""),
+                         "children": [ch.id for ch in direct],
+                         "leaf_docs": docs, "covered": covered})
+        # 阶段覆盖只对根有意义；非根父的 covers 是父包 id / 子节，不是 3..7。
+        if parent.role == "根":
+            need = ["3", "4", "5", "6", "7"]
+            missing_stages = [s for s in need if s not in set(stages)]
+        else:
+            missing_stages = []
+        return {"work_packages": rows, "missing": missing,
+                "stages": sorted(set(stages)), "missing_stages": missing_stages}
+
+    def _repair_coverage(self, tree: Tree) -> None:
+        """WBS 覆盖闸：对根和每个规划/决策父都补「没有叶子正文」的工作包。
+
+        ★ 2026-10-19：旧实现只补根；规划 c4.1 的 WP2.3 失败后没人补，
+        07 缺一节、审核 R 系列继续。现在逐层补，补完再把新节点跑完。
+        只补没人写的包；已有正文绝不改写。
+        """
+        root = tree.root()
+        if root is None:
+            return
+        for _ in range(4):                    # 根 → 规划 → 补出来的规划 → …
+            added = 0
+            parents = [root] + [n for n in tree.all() if n.role in ("规划", "决策")]
+            for parent in parents:
+                if parent is not None and parent.state == POST_DONE:
+                    added += self._repair_one(tree, parent)
+            if added == 0:
+                break
+            while tree.beat < self.max_beats:
+                n = self._pick(tree)
+                if n is None:
+                    break
+                self._run_node(tree, n)
+                self.store.save_state(tree.to_state())
+                self._heartbeat(tree)
+        # 最后把可能残留的 pending 清空
+        while tree.beat < self.max_beats:
+            n = self._pick(tree)
+            if n is None:
+                break
+            self._run_node(tree, n)
+            self.store.save_state(tree.to_state())
+            self._heartbeat(tree)
+
+    def _repair_one(self, tree: Tree, parent: Node) -> int:
+        """给一个父补它 WBS 里缺叶子正文的包；返回新增节点数。"""
+        wps = wbs_of(parent)
+        if not wps:
+            return 0
+        cov = self._coverage_summary(tree, parent)
+        missing = list(cov.get("missing") or [])
+        stage_missing = list(cov.get("missing_stages") or []) if parent.role == "根" else []
+        if not missing and not stage_missing:
+            return 0
+        extra: List[Dict[str, Any]] = []
+        for s in stage_missing:
+            extra.append({
+                "id": "STAGE-%s" % s,
+                "title": "阶段 %s 的收口正文" % s,
+                "covers": [s],
+                "required_sections": ["该阶段要交付的设计内容", "与其它阶段的接口/依赖", "验收判据"],
+                "acceptance": "有一篇覆盖阶段 %s 的正文" % s,
+                "source_refs": [],
+            })
+        existing_ids = {w.get("id") for w in wps}
+        todo = ([w for w in wps if str(w.get("id")) in missing]
+                + [w for w in extra if w.get("id") not in existing_ids])
+        if not todo:
+            return 0
+        base_batch = max([n.batch for n in tree.children(parent.id)] or [0]) + 1
+        made = 0
+        # ★ 2026-10-20：同一父可能被 _repair_coverage 连查多轮，而补跑子还没执行。
+        #   旧实现每轮都从 repair0 重新编号 ⇒ 第二轮撞 id 直接抛 ActsError
+        #   （tests/test_plan_audit 的 WBS 覆盖不全场景复现）。
+        #   现在：① 该 WP 已有未失败的补跑子 ⇒ 跳过；② id 用未占用的最小序号。
+        used_ids = set(tree.nodes)
+        for i, wp in enumerate(todo):
+            wid = str(wp.get("id") or ("REPAIR-%d" % i))
+            if any(((c.merge or {}).get("repair") and (c.merge or {}).get("wp") == wid
+                    and getattr(c, "state", "") != "失败")
+                   for c in tree.children(parent.id)):
+                continue
+            ctx = (
+                "# 工作包 [%s] %s\n\n"
+                "## required_sections\n%s\n\n## acceptance\n%s\n\n## source_refs\n%s\n\n"
+                "请写一篇完整正文，逐节覆盖 required_sections；缺材料就写进未决，不要编造。"
+                % (wid, wp.get("title", ""),
+                   "\n".join("- " + str(x) for x in (wp.get("required_sections") or [])),
+                   wp.get("acceptance", ""),
+                   "\n".join("- " + str(x) for x in (wp.get("source_refs") or []))))
+            sections = wp.get("required_sections") or []
+            # ★ 2026-10-19：补跑只补「一篇没人写的正文」，一律用执行叶子。
+            #   旧逻辑 sections>=3 就派规划，规划还要再占节点派子；nodes_max 一到，
+            #   规划节点自己完成却一个字没写（smoke3 的 WP4 就是这样丢的）。
+            role = "执行"
+            k = 0
+            cid = "%s.repair%d" % (parent.id, k)
+            while cid in used_ids:
+                k += 1
+                cid = "%s.repair%d" % (parent.id, k)
+            used_ids.add(cid)
+            child = nodes_mod.new_node(
+                cid,
+                parent=parent.id, role=role, context=ctx,
+                judge=({} if role == "规划" else {"chars_min": 800}),
+                验收标准=str(wp.get("acceptance") or ""), auth="all",
+                role_prompt=self.config.get(role).role_prompt,
+                batch=base_batch)
+            child.merge = {"wp": wid, "repair": True,
+                           "summary": "覆盖闸补跑：%s" % str(wp.get("title") or wid)[:50]}
+            if not tree.add(child):
+                break
+            self.store.append_jsonl("violations.jsonl", {
+                "event": "coverage_repair", "parent": parent.id, "wp": wid,
+                "node": child.id, "why": "工作包没有叶子正文"})
+            if self.verbose:
+                print("    coverage repair: %s/%s → %s" % (parent.id, wid, child.id))
+            made += 1
+        return made
 
     def _judge_for(self, node: Node, act: str) -> Dict[str, Any]:
         """机械判据（喂 LLAAT）：按 act 定基础形状键；叶子用父给的 judge。"""
@@ -492,7 +991,74 @@ class Engine:
             return {"json_keys": ["children"]}
         if act == "merge":
             return {"json_keys": ["去向", "reply", "未决"]}
-        return dict(node.judge or {})
+        j = dict(node.judge or {})
+        # ③ 形状闸：role 的 min_out_chars 是硬下限；父给的更小以 role 为准。
+        try:
+            floor = self.config.get(node.role).knobs.get("min_out_chars")
+            if floor:
+                j["chars_min"] = max(int(j.get("chars_min") or 0), int(floor))
+        except Exception:
+            pass
+        return j
+
+    def _normalize_payload(self, tree: "Tree", node: Node, act: str, payload: Any) -> Any:
+        """把模型常用的**同义键**收敛到契约键（确定性别名，不做语义猜测）。
+
+        ★ 2026-10-18 现场：规划节点的 plan 回吐 `{"plan_blocks":[{"title","description"}…]}`，
+          而契约要 `{"要点":[…]}` ⇒ json_keys 判不过、同 prompt 重试三次逐字复现。
+          这不是「模型不听话」能修好的；给一层**只认已知别名**的收敛，并记账。
+        """
+        if not isinstance(payload, dict):
+            return payload
+        # ★ WBS：只认已知别名；缺 要点 时从 work_packages 派生（形状兜底）。
+        if act == "plan":
+            for name in ("workpackages", "wbs", "工作包"):
+                if name in payload and "work_packages" not in payload:
+                    payload["work_packages"] = payload.pop(name)
+                    self.store.append_jsonl("violations.jsonl", {
+                        "event": "contract_alias", "node": node.id, "act": act,
+                        "from": name, "to": "work_packages"})
+            wps = payload.get("work_packages")
+            if isinstance(wps, list):
+                for i, wp in enumerate(wps):
+                    if not isinstance(wp, dict):
+                        continue
+                    wp.setdefault("id", "WP%d" % (i + 1))
+                    wp.setdefault("title", str(wp.get("id") or "工作包"))
+                    wp.setdefault("required_sections", ["该包的正文"])
+                    wp.setdefault("acceptance", "有覆盖 required_sections 的正文")
+                if not payload.get("要点"):
+                    payload["要点"] = [str(w.get("title") or w.get("id")) for w in wps if isinstance(w, dict)]
+        if act == "spawn":
+            for ch in (payload.get("children") or []):
+                if not isinstance(ch, dict):
+                    continue
+                for name in ("work_package", "wp_id", "package"):
+                    if name in ch and "wp" not in ch:
+                        ch["wp"] = ch.pop(name)
+        aliases = {
+            "plan": ("要点", ("plan_blocks", "blocks", "points", "计划", "要点列表")),
+            "spawn": ("children", ("子节点", "children_list", "tasks", "子定义")),
+            "merge": ("去向", ("direction", "decision", "next")),
+            "leaf": ("doc", ("content", "正文", "document", "body")),
+        }
+        key, names = aliases.get(act, (None, ()))
+        if key and key not in payload:
+            for name in names:
+                if name in payload:
+                    payload[key] = payload.pop(name)
+                    self.store.append_jsonl("violations.jsonl", {
+                        "event": "contract_alias", "node": node.id, "act": act,
+                        "from": name, "to": key})
+                    break
+        # merge / leaf 的必备键给安全默认（只在缺失时补，不覆盖）
+        if act == "merge":
+            payload.setdefault("reply", "")
+            payload.setdefault("未决", [])
+        elif act == "leaf":
+            payload.setdefault("reply", "")
+            payload.setdefault("未决", [])
+        return payload
 
     @staticmethod
     def _parse(text: str) -> Any:

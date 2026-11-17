@@ -31,31 +31,47 @@ stages:
     prompt: prompts/-1-entry.md
     artifact: ENTRY.md
     gate: entry-check
+    # ★ 批量/无人值守场景没有“现场对话”：REQ 首行就是用户原话，
+    #   必须作为材料交给入口 agent，否则它只能写一份无源 ENTRY。
+    inputs: ["@req"]
     l3: []
+    # 逐字记账：写 jsonl 账本为主，且一个字都不许改用户原话
+    io: write-heavy
   - n: 0
     name: 问题界定（仅给树初始轮方向）
     form: node
     covers: [0]
     prompt: prompts/00-scope.md
     artifact: 00-问题界定.md
-    gate: stage-close
+    gate: stage-filled
     l3: []
+    # ★ 2026-10-17：上游材料（L2 注入清单，agent 用 read 自己取原文）
+    #   @req = REQ/<req_id>.md（需求本体，首行是用户原话）；src-*.md = 交底材料
+    inputs: ["@req", "src-*.md"]
+    # 取证 + 写现象表：读要准、写要全
+    io: balanced
   - n: 1
     name: 需求结构化
     form: node
     covers: [1]
     prompt: prompts/01-requirements.md
     artifact: 01-需求结构化.md
-    gate: stage-close
+    gate: stage-filled
     l3: []
+    inputs: ["@req", "00-*.md"]
+    # 拆解上游 + 写三张清单：产出为主
+    io: write-heavy
   - n: 2
     name: 选驱动
     form: node
     covers: [2]
     prompt: prompts/02-drivers.md
     artifact: 02-驱动清单.md
-    gate: stage-close
+    gate: stage-filled
     l3: [打分.md]
+    inputs: ["00-*.md", "01-*.md"]
+    # 打分写驱动清单：要产出
+    io: write-heavy
 
   # ── 中段 · 3–7 合并成一颗逻辑树（★ 直接产出完整迭代计划）──────────
   - n: 3
@@ -66,11 +82,17 @@ stages:
     artifact: 07-迭代计划.md
     gate: stage-close
     l3: [设计.md, 配对.md]
+    # ★ form=tree：prompt 由 kernel 的 role.yaml 出（外层 promptasm 不参与），
+    #   所以这里的 io / l3 / prompt 都**不进模型上下文**（2026-10-17 核实：tree_exec 不碰 promptasm）。
     tree:
       executor: kernel/bin/tree            # 内层逻辑树内核的启动器
       argv: [run, --input, "{input}", --run-id, "{run_id}"]
       argv_if_frame: [--frame, "{frame}"]
-      input_globs: ["00-*.md", "01-*.md", "02-*.md", "src-*.md"]
+      # ★ 2026-10-18：源稿（src-*.md）排最前 —— 根节点的 prompt 有字符上限，
+      #   被截的是队尾；设计树首先要把 81/89 这两份源稿看全，再看 00/02/01。
+      # ★ 定向回环时把审核/仲裁产物排在最前：树重做必须先看到 must_fix；
+      #   初次 run 没有这些文件，glob 自然不命中，对正常 run 无副作用。
+      input_globs: ["review-*.json", "arbitration.jsonl", "src-*.md", "00-*.md", "02-*.md", "01-*.md"]
       # ★ 环节 3 一并「吃」原始材料 src-*.md：交底材料（如 REQ/react-loop 的
       #   src-81-*.md / src-89-*.md）是设计树要细化的对象本体，必须喂给树。
       #   glob 不命中（无 src-*.md 的需求）时自然为空，对其它需求无副作用。
@@ -88,6 +110,9 @@ stages:
     artifact: review-08.json
     gate: review-gate
     l3: []
+    inputs: ["00-*.md", "01-*.md", "02-*.md", "07-*.md"]
+    # 读通篇只写一份 JSON：读远多于写
+    io: read-heavy
   - n: 9
     name: 压缩交付
     form: node
@@ -96,6 +121,11 @@ stages:
     artifact: FINAL.md
     gate: deliver-gate
     l3: []
+    # ★ @req 是必须的：09-deliver.md 要求「第四、五段照抄入口账 REQ/<req_id>.md」，
+    #   清单里没有它 = 让 agent 抄一份它拿不到的材料（2026-10-18 修）。
+    inputs: ["@req", "00-*.md", "01-*.md", "02-*.md", "07-*.md"]
+    # 读通篇只写一份 JSON：读远多于写
+    io: read-heavy
   - n: 10
     name: 忠实性审核
     form: node
@@ -104,3 +134,6 @@ stages:
     artifact: fidelity-10.json
     gate: fidelity-gate
     l3: []
+    inputs: ["FINAL.md", "claims.jsonl", "07-*.md"]
+    # 逐条核 src：读远多于写
+    io: read-heavy

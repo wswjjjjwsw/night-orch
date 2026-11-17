@@ -55,21 +55,29 @@ class TestParams(unittest.TestCase):
         p = self.gw.params_for("根", "plan")
         self.assertEqual(p["thinking"], "low")
         self.assertTrue(p["needs_thinking"])
-        self.assertEqual(p["max_tokens"], 4096 + 2048)   # think+out
+        self.assertEqual(p["max_tokens"], 4096 + 12000)   # think+out（两段式规划）
         self.assertEqual(p["kind"], "text")
         self.assertEqual(p["retry_max"], 0)
+
+    def test_params_override_for_internal_call(self):
+        p = self.gw.params_for("根", "plan", thinking_override="off",
+                               max_tokens_override=6000)
+        self.assertEqual(p["thinking"], "off")
+        self.assertFalse(p["needs_thinking"])
+        self.assertEqual(p["max_tokens"], 6000)
 
     def test_root_spawn_params(self):
         p = self.gw.params_for("根", "spawn")
         self.assertEqual(p["thinking"], "off")
         self.assertFalse(p["needs_thinking"])
-        self.assertEqual(p["max_tokens"], 0 + 2048)
+        self.assertEqual(p["max_tokens"], 0 + 3500)
 
     def test_leaf_params_agent(self):
         p = self.gw.params_for("执行", None)
-        self.assertEqual(p["kind"], "agent")
+        # ★ 2026-10-18：叶子默认改走 text（无工具面）；agent 路径由 env 退回。
+        self.assertEqual(p["kind"], "text")
         self.assertEqual(p["thinking"], "off")
-        self.assertEqual(p["max_tokens"], 0 + 4500)
+        self.assertEqual(p["max_tokens"], 0 + 8000)
         self.assertTrue(p["may_write"])
 
 

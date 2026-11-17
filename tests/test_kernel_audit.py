@@ -58,11 +58,13 @@ class TestAudit(unittest.TestCase):
         rec = self.audit.full_review(t)
         self.assertFalse(rec["blocker"])
 
-    def test_full_review_blocker_on_failed(self):
+    def test_full_review_failed_is_finding_not_blocker(self):
+        # ★ 2026-10-18 改口径：失败节点记「未审」finding，不阻塞父收拢（76 §5.1）。
         t = _tree_with_children(1)
         t.get("root.c1.0").state = "失败"
         rec = self.audit.full_review(t)
-        self.assertTrue(rec["blocker"])
+        self.assertFalse(rec["blocker"])
+        self.assertTrue(any("失败" in f for f in rec["findings"]))
 
     def test_shape_snapshot(self):
         t = _tree_with_children(3)

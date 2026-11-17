@@ -47,32 +47,35 @@ ranges:
 
 # ── act 覆盖（父的 thinking / ctx / 预算 由 act 定，76 §4.5.3 + §七 max_tokens 建议值）──
 act_overrides:
-  plan:  {thinking: low,  ctx_budget: 32768, think_budget: 4096, out_budget: 2048}   # 首轮：读上游全量 ⇒ 短产出
-  spawn: {thinking: none, ctx_budget: 8192,  think_budget: 0,    out_budget: 2048}   # 书写子定义 ⇒ 关思考
-  merge: {thinking: low,  ctx_budget: 16384, think_budget: 4096, out_budget: 2048}   # 收拢一批子 ⇒ 决策
+  # ★ 2026-10-20（两段式规划）：plan 开 thinking medium + 强 prompt，一次出 8~10 包。
+  #   out_budget 12000：一包 4~5 节 + contracts/depends_on/integration_check/failure_modes，
+  #   4000 必截断。ctx_budget 48000 给 64K 窗口留出 ~16K 输出余量。
+  plan:  {thinking: medium, ctx_budget: 48000, think_budget: 4096, out_budget: 12000}   # 首轮：读上游全量 ⇒ WBS
+  spawn: {thinking: none, ctx_budget: 32000, think_budget: 0,    out_budget: 3500}   # 书写子定义 ⇒ 关思考
+  merge: {thinking: low,  ctx_budget: 40000, think_budget: 4096, out_budget: 3000}   # 收拢一批子 ⇒ 决策
 
 # ── 6 个内置 role（76 §2.2 表，逐字搬）───────────────────────────────────
 roles:
   根:
     thinking: low                 # 由 act 覆盖；此为基础值（= plan 值）
     may_spawn: true
-    ctx_budget: 32768             # 根读远端大框架 + 全部遗留问题清单 ⇒ 32k
+    ctx_budget: 60000             # 根读源稿 + 上游产物 + 审核 must_fix ⇒ 60k
     think_budget: 4096
-    out_budget: 2048
-    min_ctx_tokens: 4096          # 读不到 4k 的"父"没资格决定树往哪长
-    min_out_chars: null           # 父无产出下限（—）
-    max_children_per_round: 3     # 每轮最多拉 3 个（总量靠多轮累积）
+    out_budget: 4000
+    min_ctx_tokens: 4096
+    min_out_chars: null
+    max_children_per_round: 4     # 每轮最多拉 4 个（总量靠多轮累积）
     may_write: false
     role_prompt: kernel/prompts/根.md
-    max_rounds: 8
+    max_rounds: 10
     acts: [plan, spawn, merge]
 
   规划:
     thinking: low
     may_spawn: true
-    ctx_budget: 16384             # 非根父 = 16k（N25 倾向值）
+    ctx_budget: 32000             # 非根父：一个工作包 + 全局 must_fix
     think_budget: 4096
-    out_budget: 2048
+    out_budget: 3500
     min_ctx_tokens: 4096
     min_out_chars: null
     max_children_per_round: 3
@@ -84,9 +87,9 @@ roles:
   决策:
     thinking: low
     may_spawn: true
-    ctx_budget: 16384
+    ctx_budget: 32000
     think_budget: 4096
-    out_budget: 2048
+    out_budget: 3000
     min_ctx_tokens: 4096
     min_out_chars: null
     max_children_per_round: 3
@@ -98,11 +101,11 @@ roles:
   执行:
     thinking: none                # 长文型一律关思考（产出越长越要关）
     may_spawn: false              # 递归在形状上断掉
-    ctx_budget: 8192              # 中 prefill
+    ctx_budget: 24000             # 中 prefill（含全局 must_fix）
     think_budget: 0
-    out_budget: 4500              # 长 ~3000 字
-    min_ctx_tokens: null          # —（叶子无读下限）
-    min_out_chars: 1500           # 最低 1500 字 ⇒ 想切碎也切不碎
+    out_budget: 8000              # 长 ~5000 字
+    min_ctx_tokens: null
+    min_out_chars: 1200           # 父的 judge 默认 chars_min=1200；3000 会把窄包判死
     max_children_per_round: 0
     may_write: true               # 照要点写一篇长文，写到指定位置
     role_prompt: kernel/prompts/执行.md
@@ -112,11 +115,11 @@ roles:
   调研:
     thinking: none
     may_spawn: false
-    ctx_budget: 8192
+    ctx_budget: 16000
     think_budget: 0
-    out_budget: 2048              # 中 ~800 字
+    out_budget: 4000              # 中 ~1300 字
     min_ctx_tokens: null
-    min_out_chars: 800
+    min_out_chars: 1200
     max_children_per_round: 0
     may_write: false              # 只读，不改任何东西
     role_prompt: kernel/prompts/调研.md
@@ -126,9 +129,9 @@ roles:
   审计:
     thinking: low                 # 全量 prefill + 短判断 ⇒ 短产出思考收敛
     may_spawn: false
-    ctx_budget: 32768             # 大 32k（全量 prefill 待审内容）
+    ctx_budget: 60000             # 大（全量 prefill 待审内容）
     think_budget: 4096
-    out_budget: 2048              # 短
+    out_budget: 3000              # 短
     min_ctx_tokens: 4096
     min_out_chars: null
     max_children_per_round: 0
