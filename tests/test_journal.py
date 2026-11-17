@@ -97,6 +97,47 @@ class TestJournal(unittest.TestCase):
             self.assertIn("a.md", st["artifacts"])
             self.assertEqual(st["close"]["delivery"], "VERIFIED")
 
+    def test_kill9_planned后恢复不重复采纳(self):
+        """Planned 后 kill -9：恢复读回 Planned；补 Accepted 只采纳一次。"""
+        import subprocess
+        import sys as _sys
+        import time
+        code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, %r)\n"
+            "from orch.journal import Journal\n"
+            "j = Journal.writer(Path(sys.argv[1]), 'r')\n"
+            "j.append('ActionPlanned', key='k', step=1, reserved_calls=1)\n"
+            "Path(sys.argv[1], 'ready').write_text('1')\n"
+            "time.sleep(30)\n" % str(ROOT))
+        self.dir.mkdir(parents=True, exist_ok=True)
+        p = subprocess.Popen([_sys.executable, "-c", code, str(self.dir)])
+        try:
+            for _ in range(200):
+                if (self.dir / "ready").exists():
+                    break
+                time.sleep(0.01)
+            self.assertTrue((self.dir / "ready").exists(), "子进程未就绪")
+        finally:
+            p.kill()
+            p.wait(timeout=10)
+        with Journal.writer(self.dir, "r") as j:
+            self.assertEqual([e.type for e in j.read()], ["ActionPlanned"])
+            j.append("Accepted", key="k", step=1, reserved_calls=1)
+            accepted = [e for e in j.read() if e.type == "Accepted"]
+            self.assertEqual(len(accepted), 1)
+
+    def test_快照落后可判定重建(self):
+        with Journal.writer(self.dir, "r") as j:
+            j.append("RunStarted")
+            j.write_snapshot({"started": True})
+            self.assertTrue(j.snapshot_is_current())
+            j.append("RunFrozen", partial=False)
+            self.assertFalse(j.snapshot_is_current())
+            rebuilt = fold_state(j.read())
+            self.assertTrue(rebuilt["frozen"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
