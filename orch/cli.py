@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import os
 import sys
 from pathlib import Path
@@ -133,6 +134,27 @@ def _build_parser() -> argparse.ArgumentParser:
     pn.add_argument("--max-stages", type=int, default=None, help="本次最多执行几拍")
     pn.add_argument("--dry-run", action="store_true", help="只打印重跑计划，不执行")
 
+    # ★ 公开能力合同 v1：submit / status / advance（JSON 输出，stderr 只放诊断）
+    def _add_workspace(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--workspace", default=os.environ.get("ORCH_STAGING_ROOT") or "",
+                        help="工作区根（缺省 ORCH_STAGING_ROOT 或 <root>/staging）")
+
+    ps = sub.add_parser("submit", parents=[common], help="提交设计请求（JSON 输出）")
+    _add_workspace(ps)
+    ps.add_argument("--request-file", required=True,
+                    help="DesignRequest JSON 文件（或 - 从 stdin 读）")
+    ps.add_argument("--no-advance", action="store_true",
+                    help="只登记，不推进（供 worker 后续 advance）")
+
+    pst = sub.add_parser("status", parents=[common], help="查询 run 公开状态（JSON）")
+    _add_workspace(pst)
+    pst.add_argument("--run-id", required=True)
+
+    pa = sub.add_parser("advance", parents=[common], help="内部推进/恢复（worker）")
+    _add_workspace(pa)
+    pa.add_argument("--run-id", required=True)
+    pa.add_argument("--max-stages", type=int, default=None)
+
     return p
 
 
@@ -196,6 +218,77 @@ def cmd_rerun(args: argparse.Namespace) -> int:
         lock.release()
 
 
+# ── 公开能力合同 v1（JSON 输出）──────────────────────────────────────────
+def _workspace(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "workspace", "") or os.environ.get("ORCH_STAGING_ROOT") or ""
+    return Path(raw).expanduser() if raw else (ROOT / "staging")
+
+
+def _service(args: argparse.Namespace):
+    from orch.service import DesignService, ServiceConfig
+    ws = _workspace(args)
+    cfg = ServiceConfig(workspace=ws, repo_root=ROOT,
+                        stages_path=Path(args.stages), verbose=bool(args.verbose))
+    return DesignService(cfg, _make_client(), orch_config=_make_config(args.verbose))
+
+
+def _json_out(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    from orch.contracts import ContractError, DesignRequest
+    try:
+        raw = sys.stdin.read() if args.request_file == "-" else Path(
+            args.request_file).read_text(encoding="utf-8")
+        req = DesignRequest.from_obj(json.loads(raw))
+    except (OSError, json.JSONDecodeError, ContractError) as exc:
+        _json_out({"error": str(exc), "kind": "invalid_request"})
+        print(f"submit 请求非法：{exc}", file=sys.stderr)
+        return 1
+    try:
+        res = _service(args).submit(req, advance=not args.no_advance)
+    except Exception as exc:  # noqa: BLE001 — 传输/冲突/环境
+        from orch.registry import RequestConflict
+        kind = "conflict" if isinstance(exc, RequestConflict) else "error"
+        _json_out({"error": str(exc), "kind": kind})
+        print(f"submit 失败：{exc}", file=sys.stderr)
+        return 1 if kind == "conflict" else 3
+    _json_out(res.to_obj())
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from orch.service import RunNotFound
+    try:
+        res = _service(args).status(args.run_id)
+    except RunNotFound as exc:
+        _json_out({"error": str(exc), "kind": "not_found"})
+        print(f"status：{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        _json_out({"error": str(exc), "kind": "error"})
+        print(f"status 失败：{exc}", file=sys.stderr)
+        return 3
+    _json_out(res.to_obj())
+    return 0
+
+
+def cmd_advance(args: argparse.Namespace) -> int:
+    from orch.service import RunNotFound
+    try:
+        res = _service(args).advance(args.run_id, max_stages=args.max_stages)
+    except RunNotFound as exc:
+        _json_out({"error": str(exc), "kind": "not_found"})
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        _json_out({"error": str(exc), "kind": "error"})
+        print(f"advance 失败：{exc}", file=sys.stderr)
+        return 3
+    _json_out(res.to_obj())
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
@@ -203,7 +296,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not ns.cmd:
         parser.print_help()
         return RC_USAGE
-    return {"decl": cmd_decl, "run": cmd_run, "rerun": cmd_rerun}[ns.cmd](ns)
+    return {"decl": cmd_decl, "run": cmd_run, "rerun": cmd_rerun,
+            "submit": cmd_submit, "status": cmd_status,
+            "advance": cmd_advance}[ns.cmd](ns)
 
 
 if __name__ == "__main__":

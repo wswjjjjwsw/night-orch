@@ -90,7 +90,9 @@ class Orchestrator:
     def __init__(self, decl: Decl, root: Any, client: Any,
                  config: Optional[OrchConfig] = None, *,
                  leo: Any = None, rescue: Any = None, arb: Any = None,
-                 req_dir: Any = None):
+                 req_dir: Any = None, journal: Any = None,
+                 artifacts: Any = None, budget: Any = None,
+                 run_id: str = ""):
         self.decl = decl
         self.root = Path(root)
         self.client = client
@@ -104,6 +106,13 @@ class Orchestrator:
         self.leo = leo
         self.rescue = rescue
         self.arb = arb
+        # ★ 公开合同层注入：journal / artifacts / budget 都是可选钩子。
+        #   缺省 None ⇒ 旧行为完全不变（离线电池与既有调用方零改动）。
+        self.journal = journal
+        self.artifacts = artifacts
+        self.budget = budget
+        self.run_id = run_id or ""
+        self.budget_exhausted = False
 
     def _ensure_helpers(self, staging_dir: Path) -> None:
         """按 staging 目录惰性建三个协作件。
@@ -257,7 +266,18 @@ class Orchestrator:
             if res.ok:
                 executed += 1
                 continue
+            if self.budget_exhausted:
+                print("  ⏸ 探索/求解预算触顶：停止新派发，转入预留收束预算")
+                break
             return self._map_failure(spec, res, ctx, ledger)
+
+        # ★ 预算触顶：不再扩树，但必须使用预留收束预算完成整合/交付（§6.2）。
+        if self.budget_exhausted:
+            if self.journal is not None:
+                self.journal.append("RunFrozen", partial=True,
+                                    why="exploration_budget_exhausted")
+            rc = self._run_delivery(ctx, ledger)
+            return rc if rc != RC_OK else RC_WALL
 
         # 退出主循环 = 本域全 verified；但冻结要求【全主推进域】都 verified
         if all(ledger.status(n) == ST_VERIFIED for n in full):
@@ -265,6 +285,91 @@ class Orchestrator:
         print(f"  ⏸ 本域 {domain} 已走完，但全流程未走完（前面仍有未 verified）"
               f"→ 不冻结，rc={RC_WALL}")
         return RC_WALL
+
+    # ------------------------------------------------- 公开合同层钩子（可选）
+    # ★ 这些钩子只在 journal/artifacts/budget 注入时生效；缺省 None 时旧行为不变。
+    def _stage_key(self, spec: StageSpec, generation: int) -> str:
+        import hashlib
+        raw = "%s|stage:%s|%s|gen:%d" % (
+            self.run_id or "run", spec.n, spec.artifact, int(generation))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _stage_generation(self, spec: StageSpec) -> int:
+        if self.journal is None:
+            return 0
+        n = 0
+        for ev in self.journal.read():
+            if ev.type == "Reject" and ev.payload.get("step") == spec.n:
+                n += 1
+        return n
+
+    def _accepted_for(self, spec: StageSpec, key: str) -> Optional[Dict[str, Any]]:
+        if self.journal is None:
+            return None
+        for ev in reversed(self.journal.read()):
+            if ev.type == "Accepted" and ev.payload.get("key") == key:
+                return dict(ev.payload)
+        return None
+
+    def _journal_planned(self, spec: StageSpec, attempt: int, key: str,
+                         kind: str, input_digest: str) -> None:
+        if self.journal is None:
+            return
+        self.journal.append("ActionPlanned", key=key, step=spec.n, act="stage",
+                            attempt=int(attempt), budget_kind=kind,
+                            reserved_calls=1, input_digest=input_digest,
+                            policy_version=str(getattr(self.decl, "version", "")))
+
+    def _journal_attempt(self, spec: StageSpec, res: StageResult, key: str,
+                         kind: str) -> None:
+        if self.journal is None:
+            return
+        if res.status == ST_OK:
+            self.journal.append("Accepted", key=key, step=spec.n, act="stage",
+                                budget_kind=kind, reserved_calls=1,
+                                artifact=res.artifact, cost={"calls": 1},
+                                usage_known=False)
+        else:
+            code = res.exit_class if res.status == ST_REWORK else (
+                "env" if res.status == ST_ENV else "abort")
+            self.journal.append("Reject", key=key, step=spec.n, act="stage",
+                                code=code, why=str(res.notes)[:300],
+                                retryable=(res.status in (ST_REWORK, ST_ENV)))
+        if self.budget is not None:
+            self.budget.charge(kind, 1, usage_known=False)
+
+    def _seal_stage_artifact(self, spec: StageSpec, artifact: Optional[str]) -> Any:
+        if self.artifacts is None or self.journal is None or not artifact:
+            return None
+        p = Path(artifact)
+        if not p.exists():
+            return None
+        try:
+            text = p.read_text(encoding="utf-8")
+            ref = self.artifacts.seal(spec.artifact, text)
+        except Exception as exc:  # noqa: BLE001 — 封存失败不冒充成功
+            self.journal.append("Diagnostic", event="seal_failed",
+                                step=spec.n, why=str(exc)[:200])
+            return None
+        self.journal.append("StepClosed", step=spec.n, artifact=ref.id,
+                            digest=ref.digest, ref=ref.ref, version=ref.version)
+        return ref
+
+    @staticmethod
+    def _stage_input_digest(ctx: StageContext, spec: StageSpec) -> str:
+        import hashlib
+        h = hashlib.sha256()
+        try:
+            for g in (getattr(spec, "inputs", None) or []):
+                if str(g).startswith("@"):
+                    continue
+                for p in sorted(ctx.staging_dir.glob(g)):
+                    if p.is_file():
+                        h.update(p.name.encode("utf-8"))
+                        h.update(p.read_bytes())
+        except OSError:
+            pass
+        return h.hexdigest()
 
     # ------------------------------------------------------- 跑一个环节（带重试）
     def _execute_stage(self, spec: StageSpec, ctx: StageContext, ledger: Ledger,
@@ -279,6 +384,22 @@ class Orchestrator:
         ex = dispatch(spec, ctx)
         reworks = 0
         envs = 0
+        kind = "convergence" if spec.n in self.decl.delivery else "exploration"
+        generation = self._stage_generation(spec)
+        key = self._stage_key(spec, generation)
+
+        # ★ 采纳幂等：同 key 已有 Accepted ⇒ 复用结果，不重复调用模型。
+        accepted = self._accepted_for(spec, key)
+        if accepted is not None:
+            artifact = accepted.get("artifact")
+            if artifact and Path(str(artifact)).exists():
+                ledger.append(submit_ev, n=spec.n, name=spec.name, form=spec.form,
+                              retry=False)
+                self._seal_stage_artifact(spec, str(artifact))
+                ledger.append(verify_ev, n=spec.n, artifact=artifact)
+                return StageResult(ST_OK, str(artifact), EXIT_DONE,
+                                   "已采纳动作复用（不重复调用模型）")
+
         # ★ 交付层的审核环节（8/10）用 max_rework=0：它们的「需修改」不是环节失败，
         #   而是一条**冲突**（must_fix[]）—— 由 orch.arb 裁决回环点，不是同 prompt 重跑。
         #   旧实现把 8 重试 3 次再抛「需人」，仲裁永远拿不到 must_fix。
@@ -287,10 +408,25 @@ class Orchestrator:
             attempt = reworks + envs
             ledger.append(submit_ev, n=spec.n, name=spec.name, form=spec.form,
                           retry=(attempt > 0))
+            # ★ 预算闸：探索/收束分离；触顶只停派发，已预留收束预算不被侵占。
+            if self.budget is not None and not self.budget.can_dispatch(kind, 1):
+                self.budget_exhausted = True
+                if self.journal is not None:
+                    self.journal.append("Diagnostic", event="budget_exhausted",
+                                        step=spec.n, kind=kind)
+                return StageResult(ST_ABORT, None, EXIT_TIMEOUT,
+                                   "%s 预算触顶：停止新派发" % kind)
+            if self.journal is not None:
+                self._journal_planned(spec, attempt, key, kind,
+                                      self._stage_input_digest(ctx, spec))
             res = ex.run(spec, ctx)
+            if self.journal is not None:
+                self._journal_attempt(spec, res, key, kind)
 
             if res.status == ST_OK:
                 ledger.append(verify_ev, n=spec.n, artifact=res.artifact)
+                # 数据（产物文件）已在执行器落盘；这里封存并记 StepClosed。
+                self._seal_stage_artifact(spec, res.artifact)
                 return res
             if res.status == ST_REWORK:
                 reworks += 1
@@ -365,6 +501,8 @@ class Orchestrator:
         print("  ✔ 全主推进域 verified → 冻结")
         ledger.append(EV_FREEZE, frozen_at=now_iso())
         ledger.write_view()
+        if self.journal is not None:
+            self.journal.append("RunFrozen", partial=False)
         rc = self._run_delivery(ctx, ledger)
         if rc == RC_OK:
             # ★ 非静默：入口 SOP 若被逐单跳过 ⇒ 在 FINAL.md 写明「SOP 未走」。
@@ -393,6 +531,13 @@ class Orchestrator:
         conflicts: List[Any] = []
         for n in self.decl.delivery:
             spec = self.decl.get(n)
+            if self.budget is not None and not self.budget.can_dispatch("convergence", 1):
+                self.budget_exhausted = True
+                if self.journal is not None:
+                    self.journal.append("Diagnostic", event="budget_exhausted",
+                                        step=n, kind="convergence")
+                print(f"  ⏸ 收束预算触顶：交付层 N={n} 未启动（如实报未走完）")
+                return RC_WALL
             # ★ D1：铁律「已 verified 的决不重跑、决不覆盖产物」对交付层同样成立。
             #   交付层失败后 rerun 时，前面已 verified 的交付环节必须跳过（否则会覆盖其产物）。
             if ledger.status(n) == ST_VERIFIED:
