@@ -120,12 +120,13 @@ class Tree:
 class SpawnOutcome:
     """一次 spawn 的落树结果。"""
     created: List[str] = field(default_factory=list)
+    reused: List[str] = field(default_factory=list)
     dropped: int = 0
     clamped: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
-        return {"created": list(self.created), "dropped": self.dropped,
-                "clamped": self.clamped}
+        return {"created": list(self.created), "reused": list(self.reused),
+                "dropped": self.dropped, "clamped": self.clamped}
 
 
 def wbs_of(node: Node) -> List[Dict[str, Any]]:
@@ -192,7 +193,8 @@ class Acts:
     def plan(self, node: Node, payload: Dict[str, Any]) -> None:
         """plan：把「要点 + WBS」落到 node.result（下一轮 spawn 照它写子定义）。"""
         res: Dict[str, Any] = {"要点": list(payload.get("要点") or [])}
-        for k in ("work_packages", "merge_points", "test_plan", "open_questions", "plan_audit"):
+        for k in ("work_packages", "merge_points", "test_plan", "open_questions",
+                  "plan_audit", "直接交付", "single_node"):
             if payload.get(k) is not None:
                 res[k] = payload[k]
         node.result = res
@@ -202,6 +204,9 @@ class Acts:
         """spawn：据 children[] 建子节点（受 ② 轮内、④ 总量两道硬闸约束）。"""
         children = list(payload.get("children") or [])
         outcome = SpawnOutcome()
+        # ★ 认知预算（design-system-v1 §6.2）：求解叶 / 探索探针 / 审查各有上限。
+        children, quota_dropped = self._enforce_leaf_quotas(tree, children)
+        outcome.dropped += quota_dropped
 
         # ② 轮内数量硬截
         limit = int(self.config.get(node.role).knobs.get("max_children_per_round") or 0)
@@ -225,23 +230,24 @@ class Acts:
         #   这是形状兜底，不改变父的语义；记账里看得到。
         known = [str(w.get("id")) for w in wbs_of(node) if w.get("id")]
         used = set(covered_wps(tree, node).keys())
-        # ★ 2026-10-19：根在 c2 WP1 失败后把 WP1-WP4 整批重派成 c4，WP2-WP4 出现两份。
-        #   这里只拦「已 done 且审核没点名的 WP」；审核点名的 WP 允许重做。
-        done_wps = set()
+        # ★ 重复派发复用（design-system-v1 §7）：同一逻辑派发返回已有结果引用，
+        #   不再把已完成的 WP 直接丢弃空转。真正要求返工用 rework_wps / 新目标。
+        done_by_wp: Dict[str, Node] = {}
         failed_wps: Dict[str, int] = {}
         for old in tree.children(node.id):
             ow = wp_of(old)
             if not ow:
                 continue
             if getattr(old, "state", "") == "完成":
-                done_wps.add(ow)
+                done_by_wp[ow] = old
             elif getattr(old, "state", "") == "失败":
                 failed_wps[ow] = failed_wps.get(ow, 0) + 1
         rework_wps = set(getattr(self, "rework_wps", set()) or set())
+        seen_dispatch: Dict[str, str] = {}
         for i, raw in enumerate(children):
             ch = dict(raw) if isinstance(raw, dict) else raw
             if isinstance(ch, dict):
-                role = str(ch.get("role") or "")
+                role = str(ch.get("role") or "执行")
                 wp = str(ch.get("wp") or "").strip()
                 if wp and wp not in known and "." in wp:
                     pref = wp.rsplit(".", 1)[0]
@@ -256,13 +262,24 @@ class Acts:
                             break
                 elif wp:
                     used.add(wp)
-                if wp and wp in done_wps and wp not in rework_wps:
+                # 同轮内相同逻辑派发：只建一个，其余复用（无稳定身份时不合并）
+                disp_key = self._dispatch_key(ch, wp, role)
+                if disp_key and disp_key in seen_dispatch:
                     self.violations.record(gates_mod.Violation(
-                        "duplicate_wp",
-                        "父 %s 重复派已完成的 %s（未在审核 must_fix 中点名）⇒ 丢弃"
-                        % (node.id, wp)))
-                    outcome.dropped += 1
+                        "duplicate_dispatch_reused",
+                        "父 %s 本轮重复派发同一逻辑任务 ⇒ 复用 %s"
+                        % (node.id, seen_dispatch[disp_key])))
+                    outcome.reused.append(seen_dispatch[disp_key])
                     continue
+                if wp and wp in done_by_wp and wp not in rework_wps:
+                    existing = done_by_wp[wp]
+                    if self._same_dispatch(existing, ch):
+                        self.violations.record(gates_mod.Violation(
+                            "duplicate_wp_reused",
+                            "父 %s 重复派已完成的 %s ⇒ 复用 %s（不空转）"
+                            % (node.id, wp, existing.id)))
+                        outcome.reused.append(existing.id)
+                        continue
                 if (wp and failed_wps.get(wp, 0) >= 2
                         and wp not in rework_wps):
                     # ★ 2026-10-19：失败节点每次都已内部重试过；再派新节点
@@ -291,7 +308,96 @@ class Acts:
                 outcome.dropped += 1
                 continue
             outcome.created.append(child.id)
+            if isinstance(ch, dict):
+                seen_dispatch[self._dispatch_key(
+                    ch, wp_of(child), child.role)] = child.id
         return outcome
+
+    # ── 认知预算：求解叶 / 探索探针 / 审查 ────────────────────────────────
+    _LEAF_LIMIT_ENV = {
+        "solve": ("ORCH_MAX_SOLVE_LEAVES", 6),
+        "probe": ("ORCH_MAX_PROBE_LEAVES", 2),
+        "review": ("ORCH_MAX_REVIEW_ROUNDS", 1),
+    }
+    _ROLE_KIND = {"执行": "solve", "调研": "probe", "审计": "review"}
+
+    @classmethod
+    def leaf_limits(cls) -> Dict[str, int]:
+        import os
+        out = {}
+        for kind, (name, default) in cls._LEAF_LIMIT_ENV.items():
+            try:
+                out[kind] = max(0, int(os.environ.get(name, default)))
+            except (TypeError, ValueError):
+                out[kind] = default
+        return out
+
+    @classmethod
+    def leaf_counts(cls, tree: Tree) -> Dict[str, int]:
+        counts = {"solve": 0, "probe": 0, "review": 0}
+        for n in tree.all():
+            kind = cls._ROLE_KIND.get(getattr(n, "role", ""))
+            if kind:
+                counts[kind] += 1
+        return counts
+
+    @classmethod
+    def leaf_budget_available(cls, tree: Tree) -> bool:
+        limits = cls.leaf_limits()
+        counts = cls.leaf_counts(tree)
+        return any(counts[k] < limits[k] for k in limits)
+
+    def _enforce_leaf_quotas(self, tree: Tree, children: List[Any]) -> tuple:
+        limits = self.leaf_limits()
+        counts = self.leaf_counts(tree)
+        kept: List[Any] = []
+        dropped = 0
+        for ch in children:
+            role = str(ch.get("role") or "执行") if isinstance(ch, dict) else "执行"
+            kind = self._ROLE_KIND.get(role)
+            if kind is None:
+                kept.append(ch)
+                continue
+            if counts[kind] >= limits[kind]:
+                self.violations.record(gates_mod.Violation(
+                    "leaf_budget",
+                    "认知预算触顶：%s 已 %d / 上限 %d ⇒ 不再派发（%s）"
+                    % (kind, counts[kind], limits[kind], role)))
+                dropped += 1
+                continue
+            counts[kind] += 1
+            kept.append(ch)
+        return kept, dropped
+
+    # ── 重复派发：稳定身份 ────────────────────────────────────────────────
+    @staticmethod
+    def _dispatch_key(ch: Dict[str, Any], wp: str, role: str) -> str:
+        goal = str(ch.get("目标") or ch.get("goal") or "").strip()
+        gap = str(ch.get("gap") or ch.get("关联Gap") or "").strip()
+        if not goal and not gap:
+            # 没有稳定语义身份（旧完整子定义/纯 summary）⇒ 不做合并，避免误并不同任务。
+            return ""
+        return "|".join([role, wp, goal[:120], gap[:120]])
+
+    @staticmethod
+    def _same_dispatch(existing: Node, ch: Dict[str, Any]) -> bool:
+        """已有子与本轮子定义是否同一逻辑派发（语义不同的任务不误合并）。
+
+        旧完整子定义没有 goal/gap 稳定身份时，以 WP 相同为同一派发（兼容旧行为）；
+        有 goal 时要求 goal（以及双方都给了 gap 时的 gap）一致。
+        """
+        old = existing.merge if isinstance(existing.merge, dict) else {}
+        old_goal = str(old.get("goal") or "").strip()
+        new_goal = str(ch.get("目标") or ch.get("goal") or "").strip()
+        if not old_goal or not new_goal:
+            return True
+        if old_goal[:120] != new_goal[:120]:
+            return False
+        old_gap = str(old.get("gap") or "").strip()
+        new_gap = str(ch.get("gap") or ch.get("关联Gap") or "").strip()
+        if old_gap and new_gap and old_gap[:120] != new_gap[:120]:
+            return False
+        return True
 
     # ★ 2026-10-18 18:25：「合法取值域从来没进过 prompt」（79 号文档根因 C 的同一形状）。
     #   现场：根 spawn 给出 `"overrides": {"act": "write", "target": "...", "max_tokens": 4096}`，
@@ -370,7 +476,13 @@ class Acts:
         return overrides, judge
 
     def _build_child(self, parent: Node, ch: Dict[str, Any], *, batch: int, idx: int) -> Node:
-        role = str(ch.get("role") or "")
+        # ★ v2 最小子定义（design-system-v1 §7）：模型只给目标/Gap/期望（+可选角色），
+        #   其余机械字段由 Harness 生成；旧完整子定义继续兼容。
+        goal = str(ch.get("目标") or ch.get("goal") or "").strip()
+        gap = str(ch.get("gap") or ch.get("关联Gap") or "").strip()
+        expect = str(ch.get("期望") or ch.get("expect")
+                     or ch.get("验收标准") or "").strip()
+        role = str(ch.get("role") or "执行").strip()
         if role not in self.config.roles:
             raise ActsError("子定义 role 未声明：%r（父 %s）" % (role, parent.id))
         # ★ 2026-10-18 18:50：禁止「决策 → 决策/规划」的父型链。
@@ -393,8 +505,19 @@ class Acts:
             except ConfigError as exc:
                 raise ActsError("子定义 overrides 非法（父 %s）：%s" % (parent.id, exc)) from exc
         wp = str(ch.get("wp") or "").strip()
-        summary = str(ch.get("summary") or "").strip()
-        context = str(ch.get("context") or "")
+        summary = str(ch.get("summary") or "").strip() or goal[:60]
+        context = str(ch.get("context") or "").strip()
+        if not context:
+            parts: List[str] = []
+            if goal:
+                parts.append("# 任务目标\n" + goal)
+            if gap:
+                parts.append("# 关联 Gap\n" + gap)
+            if expect:
+                parts.append("# 期望结果/验收\n" + expect)
+            context = "\n\n".join(parts)
+        elif goal and goal not in context:
+            context = "# 任务目标\n%s\n\n%s" % (goal, context)
         if wp:
             context = "# 工作包 [%s]\n%s" % (wp, context)
             # ★ 2026-10-20 两段式规划：把该包的 decisions / section_questions / contracts
@@ -428,14 +551,24 @@ class Acts:
             role=role,
             context=context,
             judge=judge,
-            验收标准=str(ch.get("验收标准") or ""),
-            auth=str(ch.get("auth") or ""),
+            验收标准=str(ch.get("验收标准") or expect or ""),
+            auth=str(ch.get("auth") or parent.auth or ""),
             role_prompt=self.config.get(role).role_prompt,
             batch=int(batch),
         )
         child.overrides = overrides
-        child.merge = ({"wp": wp, "summary": summary} if wp
-                       else ({"summary": summary} if summary else None))
+        meta: Dict[str, Any] = {}
+        if wp:
+            meta["wp"] = wp
+        if summary:
+            meta["summary"] = summary
+        if goal:
+            meta["goal"] = goal[:240]
+        if gap:
+            meta["gap"] = gap[:240]
+        if expect:
+            meta["expect"] = expect[:240]
+        child.merge = meta or None
         return child
 
     # ── merge ────────────────────────────────────────────────────────────
@@ -448,7 +581,8 @@ class Acts:
         keep = {}
         res = node.result
         if isinstance(res, dict):
-            for k in ("work_packages", "merge_points", "test_plan", "open_questions", "plan_audit"):
+            for k in ("work_packages", "merge_points", "test_plan", "open_questions",
+                      "plan_audit", "_reused", "_fact_changes"):
                 if k in res:
                     keep[k] = res[k]
         node.result = dict(payload)

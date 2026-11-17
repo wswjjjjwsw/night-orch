@@ -37,10 +37,11 @@ class TestStore(unittest.TestCase):
         self.assertIn("at", rows[0])
 
     def test_jsonl_白名单(self) -> None:
+        # ★ design-system-v1 §5.1：新增 facts.jsonl（事实账本）与 exposures.jsonl（暴露集）。
         self.assertEqual(
             set(JSONL_NAMES),
             {"rounds.jsonl", "violations.jsonl", "audit.jsonl", "pi-log.jsonl", "rescue.jsonl",
-             "plan-audit.jsonl"},
+             "plan-audit.jsonl", "facts.jsonl", "exposures.jsonl"},
         )
         with self.assertRaises(StoreError):
             self.st.append_jsonl("不存在.jsonl", {})

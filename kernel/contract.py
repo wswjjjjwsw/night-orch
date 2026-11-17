@@ -44,15 +44,26 @@ MERGE_ALLOWED: Tuple[str, ...] = (
 )
 MERGE_DIRECTIONS: Tuple[str, ...] = ("再派", "切分", "收束")
 
-# ── spawn 键（逐字照 76 §3.3②）──────────────────────────────────────────
+# ── spawn 键（逐字照 76 §3.3②；v2 最小合同见下）────────────────────────
 SPAWN_REQUIRED: Tuple[str, ...] = ("children",)
 SPAWN_ALLOWED: Tuple[str, ...] = ("children",)
 CHILD_REQUIRED: Tuple[str, ...] = ("role", "summary", "context", "judge", "验收标准", "auth")
 CHILD_ALLOWED: Tuple[str, ...] = ("role", "wp", "summary", "overrides", "context", "judge", "验收标准", "auth")
 
+# ── v2 最小子定义（design-system-v1 §7）─────────────────────────────────
+# 模型只给「它独有的信息」：目标、关联 Gap、期望结果/验收含义、可选角色建议。
+# 节点 id / parent / depth / 计数 / 权限 / 预算 / 契约版本 / 路径 一律由 Harness 生成。
+CHILD_MIN_REQUIRED: Tuple[str, ...] = ("目标", "期望")
+CHILD_MIN_ALLOWED: Tuple[str, ...] = (
+    "目标", "goal", "gap", "关联Gap", "期望", "expect", "验收标准",
+    "role", "wp", "context", "summary", "overrides", "judge", "auth",
+)
+CHILD_ALLOWED_ALL: Tuple[str, ...] = tuple(sorted(set(CHILD_ALLOWED) | set(CHILD_MIN_ALLOWED)))
+
 # ── plan 键（逐字照 76 §3.3③）───────────────────────────────────────────
 PLAN_REQUIRED: Tuple[str, ...] = ("要点",)
-PLAN_ALLOWED: Tuple[str, ...] = ("要点", "work_packages", "merge_points", "test_plan", "open_questions")
+PLAN_ALLOWED: Tuple[str, ...] = ("要点", "work_packages", "merge_points", "test_plan",
+                                 "open_questions", "直接交付", "single_node")
 
 # ── leaf 键（逐字照 76 §3.3④，已删 kind/children）────────────────────────
 LEAF_REQUIRED: Tuple[str, ...] = ("reply", "未决")
@@ -154,7 +165,7 @@ def _check_merge(p: Dict[str, Any], *, may_spawn: bool) -> List[str]:
     if direction == "切分" and "切分目标" not in p:
         vs.append("形状不合：去向=切分 时必填「切分目标」")
     if direction == "收束" and "uncovered" not in p:
-        vs.append("形状不合：去向=收束 时必填 uncovered（D3 收束闸）")
+        vs.append("形状不合：去向=收束 时必填 uncovered（如实列出未解项，可为 []）")
 
     # 类型
     if "reply" in p and not isinstance(p["reply"], str):
@@ -197,10 +208,21 @@ def _check_spawn(p: Dict[str, Any], *, may_spawn: bool) -> List[str]:
         if not isinstance(ch, dict):
             vs.append("形状不合：children[%d] 必须是对象" % i)
             continue
-        for k in CHILD_REQUIRED:
-            if k not in ch:
-                vs.append("形状不合：children[%d] 缺键 %r" % (i, k))
-        vs += _unknown_keys(ch, CHILD_ALLOWED, "children[%d]" % i)
+        if all(k in ch for k in CHILD_REQUIRED):
+            # 旧完整子定义（过渡期兼容）
+            for k in CHILD_REQUIRED:
+                if k not in ch:
+                    vs.append("形状不合：children[%d] 缺键 %r" % (i, k))
+            vs += _unknown_keys(ch, CHILD_ALLOWED_ALL, "children[%d]" % i)
+        else:
+            # v2 最小子定义：只要求 目标 + 期望；其余由 Harness 生成
+            for k in CHILD_MIN_REQUIRED:
+                if k not in ch:
+                    vs.append("形状不合：children[%d] 缺键 %r（最小合同：目标 + 期望）"
+                              % (i, k))
+            vs += _unknown_keys(ch, CHILD_MIN_ALLOWED, "children[%d]" % i)
+            if "role" in ch and not isinstance(ch["role"], str):
+                vs.append("形状不合：children[%d].role 必须是字符串" % i)
         if "judge" in ch and not isinstance(ch["judge"], dict):
             vs.append("形状不合：children[%d].judge 必须是对象" % i)
     return vs

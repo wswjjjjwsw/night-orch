@@ -50,9 +50,12 @@ class Report:
         def doc_of(n: Any) -> str:
             if getattr(n, "state", "") == "失败":
                 return ""
-            if n.role not in ("执行", "调研"):
-                return ""
-            return (items.get(n.id, "") or "").strip()
+            if n.role in ("执行", "调研"):
+                return (items.get(n.id, "") or "").strip()
+            # ★ 零叶完整交付（§6.1）：根直接产出的正文也要能进 produces。
+            if root is not None and n.id == root.id:
+                return (items.get(n.id, "") or "").strip()
+            return ""
 
         def root_child_of(n: Any) -> Any:
             cur = n
@@ -219,7 +222,8 @@ class Report:
         else:
             picked = 0
             for _depth, node in self._by_depth(tree):
-                if node.role not in ("执行", "调研"):
+                if node.role not in ("执行", "调研") and not (
+                        root is not None and node.id == root.id):
                     continue
                 body = doc_of(node)
                 if not body:

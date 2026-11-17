@@ -42,6 +42,7 @@ from kernel import prompts as prompts_mod
 from kernel.acts import Acts, Tree, summary_of, wbs_of, wp_of
 from kernel.audit import Audit
 from kernel.config import Config
+from kernel.facts import FactLedger
 from kernel.judge import EXIT_DONE, EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT
 from kernel.land import Land
 from kernel.nodes import (
@@ -104,6 +105,7 @@ class Engine:
         self.rework_wps: set = set()
         self.land = Land(self.store)
         self.report = Report(self.store)
+        self.facts = FactLedger(self.store)
         self.produces_rel = produces_rel
         self.pending_rel = pending_rel
         self.session = Session(self.store.run_dir)
@@ -287,6 +289,16 @@ class Engine:
             return None
         return max(c.batch for c in children)
 
+    @staticmethod
+    def _direct_delivery(node: Node) -> bool:
+        """plan 是否声明「无需分治，直接交付」（零叶完整交付，§6.1）。"""
+        if not isinstance(node.result, dict):
+            return False
+        for k in ("直接交付", "single_node", "single"):
+            if node.result.get(k):
+                return True
+        return False
+
     # ── 一个节点的 episode ───────────────────────────────────────────────
     def _run_node(self, tree: Tree, node: Node) -> None:
         role = self.config.get(node.role)
@@ -297,6 +309,12 @@ class Engine:
         if node.act is None:
             # 首轮：plan + spawn
             if not self._run_act(tree, node, "plan"):
+                return
+            # ★ 零叶完整交付（§6.1）：小任务可以不分治，由根直接产出正文。
+            if self._direct_delivery(node):
+                if not self._run_act(tree, node, "leaf"):
+                    return
+                nodes_mod.transition(node, POST_DONE)
                 return
             if not self._run_act(tree, node, "spawn"):
                 return
@@ -315,6 +333,10 @@ class Engine:
         if direction in ("再派", "切分"):
             if node.round >= role.max_rounds:
                 self._force_close(tree, node, "max_rounds 到数，强制收束")
+                return
+            # ★ 认知预算触顶（求解叶/探针/审查）⇒ 停止扩树，仍允许收束交付。
+            if not self.acts.leaf_budget_available(tree):
+                self._force_close(tree, node, "认知预算触顶，强制收束（不再扩树）")
                 return
             if not self._run_act(tree, node, "spawn"):
                 return
@@ -363,12 +385,16 @@ class Engine:
                  retry_why: str = "") -> Dict[str, Any]:
         """一次模型调用 + parse + 契约 + 机械判据 + 落树（不推进状态）。"""
         role = self.config.get(node.role)
-        eff = self.config.effective(node.role, act) if role.may_spawn \
-            else self.config.effective(node.role)
+        if role.may_spawn and act in ("plan", "spawn", "merge"):
+            eff = self.config.effective(node.role, act)
+        else:
+            eff = self.config.effective(node.role)
         ctx_budget = int(eff.get("ctx_budget") or 0)
 
         role_prompt = self._read_role_prompt(node)
         context = self._context(tree, node, act)
+        # ★ 暴露集（§5.1）：记录本次动作实际暴露的事实版本/epoch。
+        self.facts.expose(node.id, act, self.facts.epoch())
         if retry_why:
             # 把机械判据的拒因放在最前面：模型必须先看到「上一轮差在哪」。
             context = ("# 上一轮为什么不算数（必须针对性修正）\n"
@@ -422,6 +448,10 @@ class Engine:
             self._record_round(node, act, seconds, len(result.text), EXIT_SHAPE)
             return {"ok": False, "kind": EXIT_SHAPE, "why": str(exc)[:300]}
 
+        # ④a 暴露集复核（§5.1）：merge/leaf 前检查动作输入 epoch 之后的事实变更。
+        if act in ("merge", "leaf"):
+            self._check_fact_changes(tree, node)
+
         # ④b 两段式规划：根 plan 落树后再跑一次「覆盖/职责审计 + 决策/细节问题」补丁。
         #     它是增量：审计失败只记账，stage-1 的 WBS 仍然有效。
         if act == "plan":
@@ -465,9 +495,12 @@ class Engine:
             self.acts.plan(node, payload)
         elif act == "spawn":
             outcome = self.acts.spawn(node, payload, tree, batch=node.round + 1)
+            if isinstance(node.result, dict) and outcome.reused:
+                node.result["_reused"] = list(outcome.reused)
             if self.verbose:
-                print("      spawn 落树：created=%s dropped=%d clamped=%d"
-                      % (outcome.created, outcome.dropped, outcome.clamped))
+                print("      spawn 落树：created=%s reused=%s dropped=%d clamped=%d"
+                      % (outcome.created, outcome.reused,
+                         outcome.dropped, outcome.clamped))
         elif act == "merge":
             self.acts.merge(node, payload)
         else:
@@ -608,6 +641,35 @@ class Engine:
             "open_questions": oq, "seconds": round(seconds, 3)})
         self._heartbeat(tree)
 
+    def _check_fact_changes(self, tree: Tree, node: Node) -> None:
+        """检查事实变更与本次暴露集的交集；有交集则标注需复核（有界）。"""
+        exp = self.facts.last_exposure(node.id)
+        if not exp:
+            return
+        changes = self.facts.changed_since(int(exp.get("epoch") or 0))
+        if not changes:
+            return
+        exposed = exp.get("facts") or {}
+        affected = [r for r in changes if str(r.get("id")) in exposed]
+        if not affected:
+            return
+        items = [{"id": r.get("id"), "version": r.get("version"),
+                  "digest": r.get("digest"), "source": r.get("source")}
+                 for r in affected]
+        if not isinstance(node.result, dict):
+            node.result = {"result": node.result}
+        try:
+            limit = max(0, int(os.environ.get("ORCH_FACT_RECHECK_LIMIT", "1")))
+        except (TypeError, ValueError):
+            limit = 1
+        count = int(node.result.get("_fact_recheck_count") or 0) + 1
+        node.result["_fact_changes"] = items
+        node.result["_fact_recheck_count"] = count
+        self.store.append_jsonl("violations.jsonl", {
+            "event": "fact_changed", "node": node.id,
+            "exposed_epoch": exp.get("epoch"), "changes": items,
+            "status": ("recheck_required" if count <= limit else "unresolved")})
+
     def _fail_node(self, tree: Tree, node: Node, why: str) -> None:
         """把一个节点标失败（失败 = 终态，不消失；父收拢时以机械模板出现）。"""
         if node.state == POST_RUNNING:
@@ -626,7 +688,8 @@ class Engine:
         """驱动器强制收束（打日志，不静默）。"""
         keep = {}
         if isinstance(node.result, dict):
-            for k in ("work_packages", "merge_points", "test_plan", "open_questions", "plan_audit"):
+            for k in ("work_packages", "merge_points", "test_plan", "open_questions",
+                      "plan_audit", "_reused", "_fact_changes"):
                 if k in node.result:
                     keep[k] = node.result[k]
         node.result = dict(node.result or {})
@@ -641,6 +704,34 @@ class Engine:
             nodes_mod.transition(node, POST_DONE)
         else:
             node.state = POST_DONE
+
+    def _collect_unresolved_facts(self, tree: Tree) -> None:
+        """把超限未复核的事实变更写进根未决清单（不静默）。"""
+        try:
+            limit = max(0, int(os.environ.get("ORCH_FACT_RECHECK_LIMIT", "1")))
+        except (TypeError, ValueError):
+            limit = 1
+        unresolved: List[Dict[str, Any]] = []
+        for n in tree.all():
+            if not isinstance(n.result, dict):
+                continue
+            fc = n.result.get("_fact_changes")
+            if fc and int(n.result.get("_fact_recheck_count") or 0) > limit:
+                unresolved.extend(fc)
+        if not unresolved:
+            return
+        root = tree.root()
+        if root is not None:
+            if not isinstance(root.result, dict):
+                root.result = {}
+            unc = root.result.get("uncovered")
+            unc = unc if isinstance(unc, list) else []
+            for it in unresolved:
+                unc.append({"what": "事实变更未复核：%s" % it.get("id"),
+                            "why": "动作暴露 epoch 之后事实已修订"})
+            root.result["uncovered"] = unc
+        self.store.append_jsonl("violations.jsonl",
+                                {"event": "fact_unresolved", "items": unresolved})
 
     # ── 审计枝 ───────────────────────────────────────────────────────────
     def _maybe_attach_audit(self, tree: Tree, node: Node) -> None:
@@ -678,6 +769,7 @@ class Engine:
             exit_class, rc = EXIT_ENV, 3
         else:
             exit_class, rc = EXIT_SHAPE, 1
+        self._collect_unresolved_facts(tree)
         v = self.report.write_all(tree, produces_rel=self.produces_rel,
                                   pending_rel=self.pending_rel, exit_class=exit_class)
         self.store.save_state(tree.to_state())
@@ -720,19 +812,24 @@ class Engine:
                 + "\n落实纪律：修正只改你负责范围内的写法与口径，**不新增工作包**；"
                   "标了「不属于你的 WP」的条目不要代劳、不要为它新建子包，"
                   "只在自己的引用处保持同一口径。")
+        facts_text = self.facts.render()
+        if facts_text:
+            lines.append(
+                "# 当前有效事实（版本化；引用时必须带来源与版本，不得把推论写成事实）\n"
+                + facts_text)
         if act == "plan":
             lines.append("# 上游输入\n" + (node.context or "（无）"))
             if node.role == "根":
                 lines.append(
                     "# 你要做的（一次完成，不要调用任何工具）\n"
-                    "1. 先在思考中列出 16 个必须独立设计的子问题（**不要输出**）。\n"
-                    "2. 输出 8~10 个工作包；每个包 4~5 个 required_sections。\n"
-                    "   每包必须有：contracts（共享字段/接口/不变量）、depends_on（依赖的 WP id）、\n"
-                    "   integration_check（怎么验集成）、failure_modes（会怎么失败）。\n"
-                    "3. covers 合起来必须覆盖阶段 3、4、5、6、7（写字符串 \"3\"…\"7\"）。\n"
-                    "4. 自检：有没有未覆盖的子问题？有没有职责重叠？有没有为凑数拆包？修正后再输出。\n"
-                    "5. 只输出 plan JSON；字符串紧凑。要点[] 与 work_packages 一一对应，每条一句话。\n"
-                    "不要在这里写正文；正文由后面的执行叶子写。")
+                    "1. 先判断任务是否需要分治。**不需要**时输出 "
+                    '{"要点": ["…"], "直接交付": true} 并停止——驱动器会让你直接产出正文。\n'
+                    "2. 需要分治时，按问题组织 work_packages；数量由问题决定，"
+                    "不要求固定 8~10 个，也不要求覆盖阶段编号。\n"
+                    "3. 每个包给 required_sections（这一包必须回答的小节）与 acceptance；"
+                    "有共享契约/依赖/失败模式时写 contracts / depends_on / failure_modes。\n"
+                    "4. 自检：有没有职责重叠？有没有为凑数拆包？修正后再输出。\n"
+                    "5. 只输出 plan JSON；不要在这里写正文。")
             else:
                 own_wp = wp_of(node)
                 own_sections: List[str] = []
@@ -790,17 +887,31 @@ class Engine:
                                 summary_of(ch) or "-", ch.state, ch.judge_ok,
                                 ch.reply or "（无）",
                                 json.dumps(ch.未决 or [], ensure_ascii=False)))
+                fc = (ch.result or {}).get("_fact_changes") if isinstance(ch.result, dict) else None
+                if fc:
+                    lines.append("   ⚠ 事实已变更：%s（复核后再复用其结论）"
+                                 % ", ".join(str(x.get("id")) for x in fc))
+            # ★ 重复派发复用（§7）：父本轮重复派发的已完成子，把已有结果一起回给它，
+            #   避免「重复派发 ⇒ 空转」。
+            reused_ids = (node.result or {}).get("_reused") if isinstance(node.result, dict) else None
+            for cid in (reused_ids or []):
+                ch = tree.get(str(cid))
+                if ch is None:
+                    continue
+                lines.append("- %s[复用已完成, role=%s, wp=%s, summary=%s]\n   reply: %s\n   未决: %s"
+                             % (ch.id, ch.role, wp_of(ch) or "-",
+                                summary_of(ch) or "-", ch.reply or "（无）",
+                                json.dumps(ch.未决 or [], ensure_ascii=False)))
             if wbs_of(node):
                 cov = self._coverage_summary(tree, node)
                 lines.append("# WBS 覆盖（代码算的，不是猜的）\n"
                              + json.dumps(cov, ensure_ascii=False, indent=2))
                 lines.append(
                     "# 你要做的\n"
-                    "三选一（再派 / 切分 / 收束）。**只有**每个 work_package 都有子、"
-                    "且至少一篇执行/调研叶子正文，阶段 3–7 全覆盖，才允许 去向=收束；\n"
-                    "否则 去向=再派，下一批要点里写缺的 WP / 缺的阶段；"
-                    "某个子没做透就 去向=切分 + 切分目标。\n"
-                    "收束时 uncovered 必须如实列出仍未解的项（没有就 []）。")
+                    "三选一（再派 / 切分 / 收束）。收束不被 WBS 覆盖机械禁止："
+                    "只要有足够有效结论就可以随时收束；"
+                    "uncovered 必须如实列出仍未解的项（没有就 []）。"
+                    "需要更多子结论时 去向=再派；某个子没做透就 去向=切分 + 切分目标。")
             if node.round + 1 >= self.config.get(node.role).max_rounds:
                 lines.append("# ★ 已到轮数上限，驱动器要求你【收束】。")
             if not wbs_of(node):
@@ -876,10 +987,12 @@ class Engine:
     def _repair_coverage(self, tree: Tree) -> None:
         """WBS 覆盖闸：对根和每个规划/决策父都补「没有叶子正文」的工作包。
 
-        ★ 2026-10-19：旧实现只补根；规划 c4.1 的 WP2.3 失败后没人补，
-        07 缺一节、审核 R 系列继续。现在逐层补，补完再把新节点跑完。
-        只补没人写的包；已有正文绝不改写。
+        ★ design-system-v1 §6.1：固定 WBS 退出默认策略 —— 覆盖不再是派发义务。
+          默认**关闭**；仅在显式 ORCH_COVERAGE_REPAIR=1 时保留旧行为（过渡用）。
         """
+        if str(os.environ.get("ORCH_COVERAGE_REPAIR", "0")).lower() not in (
+                "1", "true", "yes", "on"):
+            return
         root = tree.root()
         if root is None:
             return
@@ -992,13 +1105,15 @@ class Engine:
         if act == "merge":
             return {"json_keys": ["去向", "reply", "未决"]}
         j = dict(node.judge or {})
-        # ③ 形状闸：role 的 min_out_chars 是硬下限；父给的更小以 role 为准。
-        try:
-            floor = self.config.get(node.role).knobs.get("min_out_chars")
-            if floor:
-                j["chars_min"] = max(int(j.get("chars_min") or 0), int(floor))
-        except Exception:
-            pass
+        # ★ design-system-v1 §6.3：不默认把输出长度当质量证据。
+        #   父显式给的 chars_min 保留；role 的 min_out_chars 只在显式开启时兜底。
+        if str(os.environ.get("ORCH_MIN_OUT_CHARS", "0")).lower() in ("1", "true", "yes", "on"):
+            try:
+                floor = self.config.get(node.role).knobs.get("min_out_chars")
+                if floor:
+                    j["chars_min"] = max(int(j.get("chars_min") or 0), int(floor))
+            except Exception:  # noqa: BLE001
+                pass
         return j
 
     def _normalize_payload(self, tree: "Tree", node: Node, act: str, payload: Any) -> Any:

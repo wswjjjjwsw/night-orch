@@ -57,45 +57,45 @@ CONTRACT_TEXT: Dict[str, str] = {
 ```""",
     "spawn": """```json
 {
-  "children": [{"role":"…","wp":"WP1","summary":"这个子节点干什么（20~60 字）","overrides":{…},"context":"…","judge":{…},"验收标准":"…","auth":"…"}]
+  "children": [
+    {"目标": "这个子要完成什么（一句话，具体）",
+     "gap": "关联的 Gap / 要回答的问题（没有就省略）",
+     "期望": "期望结果与验收含义（父据此判断是否可用）",
+     "role": "执行"}                      // role 可选；不写由 Harness 按策略定
+  ]
 }
 ```
-// ★ 合法取值域（必读，写错会被驱动器丢弃/整轮作废）：
-//   role     只能是：规划 / 决策 / 执行 / 调研 / 审计（子不能再叫「根」）
-//   wp       写本子负责的工作包 id（如 "WP1" / "WP1.2"）；父没写时驱动器按顺序兜底
-//   summary  ★ 必填：20~60 字，读者只看这一句就知道这个子节点干什么；不要写“完成设计”这类空话
-//   overrides 只能写：ctx_budget / think_budget / out_budget（只放宽预算，不能授予能力；
-//             不要写 act / target / max_tokens / role —— 这些不是 overrides）
-//   judge    只能写：json_keys / chars_min / chars_max（不要写 exit_class / why / verdict）
-//            json_keys 只能取叶子契约的键：reply / 未决 / doc / edits
-//            （要卡正文长度就用 chars_min/chars_max；不要把正文小标题写成 json_keys）""",
+// ★ 最小合同：只给模型独有的信息。节点 id / parent / 深度 / 计数 / 权限 /
+//   预算 / 契约版本 / 路径等机械字段**全部由 Harness 生成**，不要写。
+// ★ role 可选：规划 / 决策 / 执行 / 调研 / 审计；Harness 按父权限与策略校验并落实，
+//   模型不得自行授权。wp 可选；不写时 Harness 按未覆盖的工作包兜底。
+// ★ 同一逻辑派发重复出现时，Harness 会直接返回已有结果引用（不空转）；
+//   真正要返工请使用新目标/新 Gap 或显式 rework 标识。""",
     "plan": """```json
 {
-  "要点": ["这一层要哪几块 + 每块一句话"],
+  "要点": ["这一层要回答哪几块 + 每块一句话"],
+  "直接交付": true,                       // 可选：任务不需要分治时写 true（零叶完整交付）
   "work_packages": [{
     "id": "WP1",
     "title": "这一包做什么",
-    "covers": ["3","4"],
-    "required_sections": ["必交小节1","必交小节2","必交小节3","必交小节4"],
+    "covers": ["3","4"],                  // 可选：关联阶段，不是覆盖义务
+    "required_sections": ["必答小节1","必答小节2"],
     "acceptance": "拿什么判这一包做完",
     "source_refs": ["src-xx.md:12-18"],
-    "merge_point": "和哪一包在哪合并",
     "contracts": ["共享字段/接口/不变量（别的包按这个写）"],
     "depends_on": ["WP2"],
-    "integration_check": "怎么验证这一包和依赖包接上了（可执行）",
     "failure_modes": ["这一包最可能怎么失败"],
-    "decisions": ["第二段规划补：已拍定的设计取舍（2 条）"],
-    "section_questions": {"必交小节1": "执行叶子写这一节前必须先回答的问题"}
+    "decisions": ["已拍定的设计取舍（可选）"],
+    "section_questions": {"必答小节1": "执行叶子写这一节前必须先回答的问题"}
   }],
   "merge_points": ["跨包合并点"],
   "test_plan": ["怎么验证"],
   "open_questions": ["还要谁拍板"]
 }
 ```
-// ★ 根节点：输出 8~10 个包；每包 4~5 个 required_sections；covers 合起来覆盖阶段 3/4/5/6/7。
-//   每包必须给 contracts / depends_on / integration_check / failure_modes。
-// ★ 非根父：work_packages 是这一包的 2~3 个子节（id 用 WPx.y），不要重复整棵树的包。
-// ★ decisions / section_questions 由第二段规划补丁写入；第一段可以留空。""",
+// ★ 包的数量由问题决定，不要求固定 8~10 个，也不要求覆盖阶段编号。
+// ★ 不写 work_packages 时请写 "直接交付": true，由驱动器让根直接产出正文。
+// ★ 非根父：work_packages 是这一包的 2~3 个子节（id 用 WPx.y），不要重复整棵树的包。""",
     "leaf": """```json
 {
   "reply": "20~200 字",

@@ -96,7 +96,7 @@ class TestActsPlanSpawnMergeLeaf(unittest.TestCase):
         self.assertEqual(out.created, [])
         self.assertTrue(any(v.gate == "wp_domain" for v in self.acts.violations.all()))
 
-    def test_spawn_drops_done_wp_unless_rework(self):
+    def test_spawn_reuses_done_wp_unless_rework(self):
         node = self.tree.root()
         done = Node(id="root.done1", parent="root", role="执行", state="完成", batch=1)
         done.merge = {"wp": "WP1", "summary": "已完成的 WP1"}
@@ -105,7 +105,10 @@ class TestActsPlanSpawnMergeLeaf(unittest.TestCase):
                               self.tree, batch=2)
         self.assertEqual(len(out.created), 1)
         self.assertEqual(out.created[0], "root.c2.1")
-        self.assertTrue(any(v.gate == "duplicate_wp" for v in self.acts.violations.all()))
+        # ★ 重复派发返回已有结果引用，不空转（design-system-v1 §7）
+        self.assertEqual(out.reused, ["root.done1"])
+        self.assertTrue(any(v.gate == "duplicate_wp_reused"
+                            for v in self.acts.violations.all()))
         # 审核点名的 WP 允许重做
         self.acts.rework_wps = {"WP1"}
         out2 = self.acts.spawn(node, {"children": [_child(wp="WP1"), _child(wp="WP2")]},
