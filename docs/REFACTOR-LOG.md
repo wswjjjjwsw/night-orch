@@ -78,3 +78,35 @@
 - P1：公开合同 `submit/status`、journal（seq/原子提交/恢复）、动作采纳幂等、
   产物封存与 manifest、预算计量。
 - live 测试隔离（9+1 条）在 P1 一并处理，目标是默认离线全绿、live 组显式开启。
+
+## 2026-11-18 · 架构分层重构（六层纵向）
+
+### 范围与提交
+
+- 提交 `b415fb1`：迁移到 `src/design_system` 六层（L0 contracts / L1 infrastructure /
+  L2 kernel / L3 cognition / L4 orchestration / L5 entrypoints），配置迁 `config/`，
+  prompt 迁 `prompts/orchestration|cognition/`，工具迁 `tools/`，REQ 迁 `data/req/`。
+- 提交 `42bbdf8`、`cb39ef2`：测试路径与 kill -9 子进程环境修正。
+- 机器可读证据：`docs/ARCHITECTURE-V2.md`。
+
+### 结构验收
+
+- `PYTHONPATH=src python3 tools/check_layers.py` → `modules=81 violations=0 cycles=0`。
+- 负例：`tests/test_layering.py`（未归属文件、未声明依赖、私有 import、反向依赖、
+  L2–L4→L1 泄漏、非法 I/O、循环依赖逐条命中）。
+- 内核独立：`tests.test_kernel_independence.TestKernelIndependence` OK
+  （只 import L2 时不出现 L1/L3/L4/L5 模块）。
+- 策略替换：`TestPolicySwap` OK（同一内核，DesignPolicy 分治 vs AlwaysDirectPolicy 零叶）。
+
+### 全量回归（Mac mini，权威）
+
+- 命令：`cd ~/night/orch && .venv/bin/python3 -m unittest discover -s tests`
+- 结果：Ran 369 tests；failures=1，errors=9。均为基线 live 组：
+  `test_claude_cli`（9）与 `test_llaat_client.test_health_键齐全`（1）。
+- 新增测试：合同/journal/产物/预算/注册/服务/认知/局部补丁/分层/内核独立/策略替换。
+
+### 入口冒烟
+
+- `bin/orch decl config/stages.yaml` rc=0（新路径解析正确）。
+- `bin/tree --help` rc=0。
+- `PYTHONPATH=src tools/check_layers.py` 在 mini 同样 0 违规。

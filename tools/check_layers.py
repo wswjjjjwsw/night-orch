@@ -276,7 +276,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("flowchart TD")
         for edge, n in sorted(result["layer_edges"].items()):
             a, b = edge.split("->")
-            print("    %s -->|%d| %s" % (a, b, n))
+            print("    %s -->|%d| %s" % (a, n, b))
         print("```")
         return 0
     if ns.as_json:
