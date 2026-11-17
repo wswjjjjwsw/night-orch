@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from orch.decl import IO_BALANCED, IO_READ, IO_WRITE, StageSpec
-from orch.executor import StageContext
+from orch.ports import StageContext
 
 DEFAULT_BUDGET = 6000
 

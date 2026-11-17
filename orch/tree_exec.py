@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from orch.paths import resolve_run_dir
-from orch.executor import (
+from orch.ports import (
     EXIT_DONE, EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT,
     ST_ABORT, ST_ENV, ST_OK, ST_REWORK, StageContext, StageResult)
 

@@ -18,7 +18,7 @@ from common.clock import monotonic
 from common.llaat import LlaatError, LlaatUnreachable
 from common.pi_log import PiLog
 from orch import rag
-from orch.executor import (
+from orch.ports import (
     EXIT_DONE, EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT,
     ST_ABORT, ST_ENV, ST_OK, ST_REWORK, StageContext, StageResult)
 from orch.gate import RC_CLOSE, RC_MATERIAL, RC_REWORK, Gate
