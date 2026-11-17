@@ -68,7 +68,7 @@ class TestStageRescue(unittest.TestCase):
         self.assertTrue(out.down and out.stopped and out.launched and out.timed_out)
         self.assertTrue(out.inject_ok)
         self.assertGreaterEqual(out.checks, 1)
-        self.assertEqual(marker.read_text(encoding="utf-8"), INJECT_PROMPT)   # 注入逐字
+        self.assertTrue(marker.read_text(encoding="utf-8").startswith(INJECT_PROMPT))  # 注入短语在首行
         events = _events(self.d / "rescue.jsonl")
         self.assertLess(events.index("stop"), events.index("launched"))       # 停住在先
         self.assertIn("timeout_killpg", events)
@@ -96,6 +96,28 @@ class TestStageRescue(unittest.TestCase):
         self.assertFalse(d["dry"])
         self.assertTrue(d["cmd"])                        # 真会起一条命令（缺省 claude）
         self.assertIn(INJECT_PROMPT, d["inject_prompt"])
+
+
+class TestTestFuse(unittest.TestCase):
+    """★ 2026-10-18 现场：单测里**缺省命令**绝不真拉 claude（显式假桩不受限）。
+
+    现场：test_node_exec_env 用桩 LLAAT 模拟「不可达」，却走生产装配默认真 launcher
+    ⇒ `python -m unittest discover -s tests` 真拉起 claude、卡 1800s、耗额度。
+    """
+
+    def test_测试进程_能被识别(self):
+        from common.claude import under_test_runner
+        self.assertTrue(under_test_runner())
+
+    def test_缺省命令_测试进程拒拉(self):
+        import os
+        from common.claude import ALLOW_REAL_ENV, ClaudeLaunchError
+        if str(os.environ.get(ALLOW_REAL_ENV, "")).strip().lower() in (
+                "1", "true", "yes", "on"):
+            self.skipTest(f"{ALLOW_REAL_ENV}=1，本进程允许真拉")
+        with self.assertRaises(ClaudeLaunchError) as cm:
+            ClaudeLauncher(interval_s=0.01, timeout_s=0.1).launch()
+        self.assertIn("拒绝真拉", str(cm.exception))
 
 
 class TestRescueProdWiring(unittest.TestCase):

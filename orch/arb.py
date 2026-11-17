@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -44,16 +45,27 @@ class Conflict:
         if not isinstance(obj, dict):
             raise ValueError(
                 f"conflict 必须是对象或 Conflict，当前 {type(obj).__name__}")
+        def _int_of(v: Any) -> Optional[int]:
+            """把 3 / "3" / "交付层 n=10" / "stage 9" 统一成整数。
+
+            ★ 2026-10-18 19:20 现场：leo-profile 的 must_fix 写
+              `"stage": "交付层 n=10"`，`int()` 直接抛 ValueError，
+              `_arbitrate` 未捕获 ⇒ 整个 orch 进程 traceback 退出（连账都没记）。
+              仲裁层必须能读懂判者写的人话。
+            """
+            if v is None or isinstance(v, bool):
+                return None
+            if isinstance(v, int):
+                return v
+            m = re.search(r"-?\d+", str(v))
+            return int(m.group()) if m else None
+
         tgt = obj.get("stage", obj.get("target"))
-        try:
-            tgt_i = int(tgt)
-        except (TypeError, ValueError):
+        tgt_i = _int_of(tgt)
+        if tgt_i is None:
             raise ValueError(f"conflict 缺可解析的 stage/target：{obj!r}")
         src = obj.get("source", source)
-        try:
-            src_i: Optional[int] = None if src is None else int(src)
-        except (TypeError, ValueError):
-            src_i = None
+        src_i: Optional[int] = _int_of(src)
         return cls(id=str(obj.get("id") or ""), title=str(obj.get("title") or ""),
                    target=tgt_i, source=src_i, where=str(obj.get("where") or ""))
 
@@ -109,7 +121,10 @@ class Arb:
         for c in (conflicts or []):
             if isinstance(c, dict) and "stage" not in c and "target" not in c:
                 continue
-            norm.append(Conflict.from_obj(c))
+            try:
+                norm.append(Conflict.from_obj(c))
+            except ValueError:
+                continue
         if not norm:
             dec = ArbDecision(target=None, chain=[], actions=[],
                               reason="无冲突（无需回环）")

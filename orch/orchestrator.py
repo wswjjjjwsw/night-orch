@@ -33,7 +33,9 @@ from orch.ledger import (
     EV_DELIVERY_SUBMIT, EV_DELIVERY_VERIFIED, EV_FREEZE, EV_OVERRIDE, EV_REDO,
     EV_RESCUE, EV_STAGE_ABORT, EV_STAGE_ENV, EV_STAGE_REWORK, EV_STAGE_SUBMIT,
     EV_STAGE_VERIFIED, ST_VERIFIED, Ledger)
-from orch.leo import DELIVER_REVIEW_STAGES, Leo, LlaatLeoRunner, collect_prompt_inputs
+from orch.leo import (DELIVER_REVIEW_STAGES, DirectPiLeoRunner, Leo,
+                      LlaatLeoRunner, collect_prompt_inputs)
+from orch.paths import staging_dir
 from orch.req import Req
 from orch.rescue import StageRescue
 
@@ -119,7 +121,12 @@ class Orchestrator:
         if self.arb is None:
             self.arb = Arb(staging_dir)
         if self.leo is None:
-            self.leo = Leo(staging_dir, runner=LlaatLeoRunner(self.client))
+            # ★ Leo 2026-10-17：LLAAT 的 kind=agent 只认 pi / qwen，装不下 "leo-profile"
+            #   ⇒ 主路仍先走 LLAAT（离线桩/单测走这条），装不下时**降级直连 deepseek**。
+            #   直连是唯一一处「不经 LLAAT」的模型调用，例外登记在 orch/leo.py 的
+            #   DirectPiLeoRunner docstring 里。
+            self.leo = Leo(staging_dir, runner=LlaatLeoRunner(
+                self.client, fallback=DirectPiLeoRunner()))
 
     def _guard_prompt_changes(self, staging_dir: Path) -> None:
         """★ D3 真实调用点：prompt / 装配输入有改动 ⇒ 真调 leo-profile 审并记账。
@@ -210,7 +217,9 @@ class Orchestrator:
         if not req_id:
             print("run: 缺 --req-id", file=sys.stderr)
             return RC_USAGE
-        staging = self.root / "staging" / req_id
+        # ★ 工作区根走统一口径（orch/paths）：生产用 ORCH_STAGING_ROOT 指到仓库外，
+        #   这样 pi 向上找指令文件时不会再命中 orch/AGENTS.md（详见 paths 模块头）。
+        staging = staging_dir(self.root, req_id)
         staging.mkdir(parents=True, exist_ok=True)
         ledger = Ledger.at(staging / "ledger.jsonl")
         # ★ 逐单覆盖（per-req）：先读 REQ/<req_id>.md（若有）→ 应用到 decl；
@@ -260,7 +269,8 @@ class Orchestrator:
     # ------------------------------------------------------- 跑一个环节（带重试）
     def _execute_stage(self, spec: StageSpec, ctx: StageContext, ledger: Ledger,
                        submit_ev: str = EV_STAGE_SUBMIT,
-                       verify_ev: str = EV_STAGE_VERIFIED) -> StageResult:
+                       verify_ev: str = EV_STAGE_VERIFIED,
+                       max_rework: Optional[int] = None) -> StageResult:
         """跑一个环节，内含「该轮不算数 ⇒ 回退重跑」的有界重试。
 
         重试上限来自 config（内容类 max_rework / 环境类 max_env_retry），
@@ -269,6 +279,10 @@ class Orchestrator:
         ex = dispatch(spec, ctx)
         reworks = 0
         envs = 0
+        # ★ 交付层的审核环节（8/10）用 max_rework=0：它们的「需修改」不是环节失败，
+        #   而是一条**冲突**（must_fix[]）—— 由 orch.arb 裁决回环点，不是同 prompt 重跑。
+        #   旧实现把 8 重试 3 次再抛「需人」，仲裁永远拿不到 must_fix。
+        rework_limit = self.config.max_rework if max_rework is None else int(max_rework)
         while True:
             attempt = reworks + envs
             ledger.append(submit_ev, n=spec.n, name=spec.name, form=spec.form,
@@ -282,9 +296,9 @@ class Orchestrator:
                 reworks += 1
                 ledger.append(EV_STAGE_REWORK, n=spec.n, why=res.notes,
                               exit_class=res.exit_class, try_no=reworks)
-                if reworks > self.config.max_rework:
+                if reworks > rework_limit:
                     return StageResult(ST_ABORT, res.artifact, res.exit_class,
-                                       f"内容类重试超上限(max_rework={self.config.max_rework})：{res.notes}",
+                                       f"内容类重试超上限(max_rework={rework_limit})：{res.notes}",
                                        res.receipts)
                 print(f"    ↻ 该轮不算数，回退重跑 N={spec.n}"
                       f"（第 {reworks}/{self.config.max_rework} 次）：{res.notes}")
@@ -385,10 +399,18 @@ class Orchestrator:
                 print(f"  ⏭ 交付 N={n}｜{spec.name} 已 verified → 跳过（产物保留、不覆盖）")
                 continue
             print(f"  ▶ 交付 N={n}｜{spec.name}（产物 {spec.artifact}，收口闸 {spec.gate}）")
-            res = self._execute_stage(spec, ctx, ledger,
-                                      submit_ev=EV_DELIVERY_SUBMIT,
-                                      verify_ev=EV_DELIVERY_VERIFIED)
+            res = self._execute_stage(
+                spec, ctx, ledger,
+                submit_ev=EV_DELIVERY_SUBMIT,
+                verify_ev=EV_DELIVERY_VERIFIED,
+                max_rework=(0 if spec.n in DELIVER_REVIEW_STAGES else None))
             if not res.ok:
+                # ★ 审核环节判「需修改」不是没产出：产物里有 must_fix[]，那是**冲突**。
+                #   把它交给 orch.arb 选定向回环点（§2.11），而不是当环节失败直接停。
+                if spec.n in DELIVER_REVIEW_STAGES:
+                    conflicts.extend(self._conflicts_from_artifact(spec, res))
+                    if conflicts:
+                        return self._arbitrate(conflicts, ctx, ledger)
                 return self._map_failure(spec, res, ctx, ledger)
             # ★ leo-profile 终审（交付层 ⑧⑩ 的判者）
             if spec.n in DELIVER_REVIEW_STAGES:

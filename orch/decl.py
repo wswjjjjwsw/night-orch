@@ -18,6 +18,11 @@ from typing import Any, Dict, Iterable, List, Optional
 import yaml
 
 # form 的两个取值（★ 唯一分派依据）
+# 输入/输出形态（三值，owner 2026-10-17 定）
+IO_READ = "read-heavy"      # 要读的多、要写的少（审核类：通篇审核 / 压缩交付 / 忠实性审核）
+IO_WRITE = "write-heavy"    # 要写的多（入口逐字记账 / 需求结构化 / 选驱动打分）
+IO_BALANCED = "balanced"    # 读写都重（问题界定：取证 + 写现象表）
+IO_PROFILES = (IO_READ, IO_WRITE, IO_BALANCED)
 FORM_NODE = "node"
 FORM_TREE = "tree"
 FORMS = (FORM_NODE, FORM_TREE)
@@ -103,6 +108,12 @@ class StageSpec:
     artifact 该环节产物文件名
     gate     收口闸子命令名；None = 无收口闸
     l3       知识层文件（prompts/knowledge/ 下）
+    inputs   本环节要读的**上游材料**（glob，相对 staging/<req>/；`@req` = REQ/<req_id>.md）
+    io       本拍的**输入/输出形态**（read-heavy / write-heavy / balanced；空=不声明）
+             —— 说清这一拍是「要读的多」还是「要写的多」，渲染成给 agent 的取读策略提示。
+             ★ 为什么要有它：读重的环节最容易一次性把上游大文件全量读进来，
+               而本机 8091 的总上下文只有 26K（--dflash-max-ctx），一次全量读就撞顶。
+               同时它给「将来按形态接 fastpath（--fastpath-max-tokens）」留了显式依据。
     tree     仅 form=tree 时非空
     """
     n: int
@@ -113,6 +124,8 @@ class StageSpec:
     artifact: str = ""
     gate: Optional[str] = None
     l3: List[str] = field(default_factory=list)
+    inputs: List[str] = field(default_factory=list)
+    io: str = ""
     tree: Optional[TreeBinding] = None
 
     @property
@@ -156,6 +169,17 @@ class StageSpec:
             raise DeclError(f"{where}: gate 必须是非空字符串或 null")
         # l3
         l3 = _opt_str_list(raw, "l3", where)
+        # inputs（可选）：本环节要读的上游材料 glob（★★ 2026-10-17 新增）
+        #   修的是「node 环节之间完全没有材料传递」：此前只有 form=tree 有 input_globs，
+        #   0/1/2/8/9/10 全拿不到上游产物，L2「已有材料」永远是空壳，
+        #   agent 只能自己 ls/cat 满目录找上下文（实测每拍 11–16 次工具调用全耗在这）。
+        inputs = _opt_str_list(raw, "inputs", where)
+        # io（可选）：只接受三个已知值，拼错的当场报错，不静默当默认
+        io = raw.get("io", "") or ""
+        if not isinstance(io, str):
+            raise DeclError(f"{where}: io 必须是字符串（read-heavy / write-heavy / balanced）")
+        if io and io not in IO_PROFILES:
+            raise DeclError(f"{where}: io={io!r} 非法，只能是 {' / '.join(IO_PROFILES)}")
         # tree ★ 仅 form=tree 时必填；form=node 时不许出现
         tree_raw = raw.get("tree")
         if form == FORM_TREE:
@@ -169,7 +193,7 @@ class StageSpec:
                 raise DeclError(f"{where}: form=node 不该有 tree 子对象（改 form 才改形态）")
             tree = None
         return cls(n=n, name=name, form=form, covers=covers, prompt=prompt,
-                   artifact=artifact, gate=gate, l3=l3, tree=tree)
+                   artifact=artifact, gate=gate, l3=l3, inputs=inputs, io=io, tree=tree)
 
 
 def _stage_to_raw(s: StageSpec) -> Dict[str, Any]:
@@ -182,6 +206,10 @@ def _stage_to_raw(s: StageSpec) -> Dict[str, Any]:
         "n": s.n, "name": s.name, "form": s.form, "covers": list(s.covers),
         "prompt": s.prompt, "artifact": s.artifact, "l3": list(s.l3),
     }
+    if s.inputs:
+        d["inputs"] = list(s.inputs)
+    if s.io:
+        d["io"] = s.io
     if s.gate is not None:
         d["gate"] = s.gate
     if s.tree is not None:

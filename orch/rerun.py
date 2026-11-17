@@ -42,7 +42,8 @@ from typing import Any, Dict, List, Optional
 
 from common.clock import iso_from_epoch
 from orch.decl import Decl
-from orch.ledger import Ledger, ST_VERIFIED
+from orch.ledger import Ledger, ST_VERIFIED, EV_REDO
+from orch.paths import staging_dir
 from orch.orchestrator import (
     RC_OK, RC_USAGE, RC_WALL, Orchestrator, OrchConfig)
 
@@ -95,8 +96,12 @@ def plan_rerun(decl: Decl, ledger: Ledger, staging_dir: Any,
     else:
         floor = from_n
 
+    # ★ 2026-10-19：显式 --from N 时，N 本身即使已 verified 也要重跑
+    #   —— 仲裁定向回环到 3（树）时，3 早已 verified；旧逻辑跳过它，
+    #   must_fix 永远进不了树。from_n=None 的普通断点续跑保持原语义。
     to_run = [n for n in domain
-              if (floor is None or n >= floor) and n not in verified]
+              if (floor is None or n >= floor)
+              and (n == from_n or n not in verified)]
 
     skipped: List[Dict[str, Any]] = []
     for n in domain:
@@ -128,7 +133,7 @@ def rerun(decl: Decl, root: Any, client: Any, req_id: str,
           from_n: Optional[int] = None, max_stages: Optional[int] = None,
           dry_run: bool = False, config: Optional[OrchConfig] = None) -> int:
     """从「最后失败 / 指定环节」起重跑；已 verified 环节产物保留。"""
-    staging = Path(root) / "staging" / req_id
+    staging = staging_dir(root, req_id)   # ★ 同 orchestrator.run：走 orch/paths 统一口径
     ledger_path = staging / "ledger.jsonl"
     if not ledger_path.exists():
         print(f"rerun：{ledger_path} 不存在（该 req 还没跑过？）", file=sys.stderr)
@@ -152,6 +157,11 @@ def rerun(decl: Decl, root: Any, client: Any, req_id: str,
         print("rerun：无未 verified 环节，但**尚未「冻结 + 交付产物齐」**"
               "→ 走到收口 / 交付尾段去补齐（绝不静默当成功）。")
 
+    # ★ 显式 --from N：先把 N 标成「已提交/未 verified」，否则 Orchestrator 的
+    #   current_stage 看到 N 仍 verified 会直接跳过，定向回环根本进不了树。
+    if from_n is not None:
+        ledger.append(EV_REDO, n=int(from_n),
+                      why="rerun --from %d（显式定向回环）" % int(from_n))
     orch = Orchestrator(decl, root, client, config)
     rc = orch.run(req_id, floor=plan.floor, max_stages=max_stages)
 

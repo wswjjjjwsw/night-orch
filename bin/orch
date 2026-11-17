@@ -5,4 +5,14 @@
 # 业务逻辑一律在 orch/ 的 Python 里。
 # b 注：路径为 macmini 上的固定安装位（~/night/orch）。迁移根目录时同步改这两行。
 exec env PYTHONPATH="/Users/wswjjjjwsw/night/orch" \
+    ORCH_STAGING_ROOT="/Users/wswjjjjwsw/night/orch-workspace" \
+    ORCH_CLAUDE_CMD="/Users/wswjjjjwsw/.local/bin/claude -p --dangerously-skip-permissions" \
+    ORCH_NODES_MAX="32" \
+    ORCH_MAX_BEATS="80" \
+    ORCH_STRICT_DELIVER="1" \
+    ORCH_NODE_KIND="claude" \
+    ORCH_TREE_LEAF_KIND="claude" \
+    ORCH_TREE_PARENT_KIND="claude" \
+    ORCH_CLAUDE_SCHEMA="1" \
+    ORCH_MAX_PROMPT_CHARS="90000" \
     /Users/wswjjjjwsw/night/orch/.venv/bin/python3 -m orch "$@"

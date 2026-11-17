@@ -72,7 +72,9 @@ class TestStubRun(unittest.TestCase):
         self.assertIn("L0 · 系统框", call["prompt"])       # 装配含五层
         self.assertIn("L1 · 环节骨架", call["prompt"])
         self.assertIn("L4 · 这一拍", call["prompt"])
-        self.assertEqual(call["kind"], "agent")           # 经 LLAAT（agent 一拍）
+        # ★ 2026-10-18：node 环节默认走 kind=text（LLAT 纯文本转换，无工具面）。
+        #   agent 路径仍可用 ORCH_NODE_KIND=agent 回退；默认值见 orch/node_exec.py。
+        self.assertEqual(call["kind"], "text")             # 经 LLAAT（text 一拍）
         self.assertEqual(call["tags"]["stage"], -1)
         # 落账 + 产物
         led = Ledger.at(self.staging / "ledger.jsonl")

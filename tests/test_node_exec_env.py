@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import tempfile
@@ -15,12 +16,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from common.claude import DryLauncher  # noqa: E402
 from common.llaat import LlaatError, LlaatUnreachable  # noqa: E402
 from orch.decl import Decl  # noqa: E402
 from orch.executor import (  # noqa: E402
     EXIT_ENV, EXIT_SHAPE, ST_ENV, ST_REWORK, StageContext)
 from orch.node_exec import NodeExecutor  # noqa: E402
 from orch.orchestrator import RC_ENV, Orchestrator, OrchConfig  # noqa: E402
+from orch.rescue import StageRescue  # noqa: E402
 
 STAGES = ROOT / "stages.yaml"
 
@@ -67,10 +70,23 @@ class TestNodeExecEnvClass(unittest.TestCase):
         req = "env-" + uuid.uuid4().hex[:8]
         staging = ROOT / "staging" / req
         try:
+            # ★ 2026-10-18 现场：本用例走的是**生产装配**（Orchestrator._ensure_helpers），
+            #   环境类耗尽会触发救火 hook ⇒ 不注入就会**真拉 claude**：
+            #   测试套件卡住 1800s、耗额度，staging 现场留在仓库里（env-<uuid8>）。
+            #   ⇒ env 类用例一律注入 DryLauncher（与 test_rerun / test_orchestrator 同口径）。
+            rescue = StageRescue(staging, launcher=DryLauncher())
             orch = Orchestrator(self.decl, ROOT, _RaisingClient(LlaatUnreachable("down")),
-                                OrchConfig(max_env_retry=0))
+                                OrchConfig(max_env_retry=0), rescue=rescue)
             rc = orch.run(req)
             self.assertEqual(rc, RC_ENV)          # 环境不可用 ⇒ 3（而非裸 traceback/1）
+
+            # 自证：救火只「停住」，没有真拉（rescue.jsonl 无 launched / claude_done）
+            events = [json.loads(l)["event"]
+                      for l in (staging / "rescue.jsonl").read_text(encoding="utf-8").splitlines()
+                      if l.strip()]
+            self.assertIn("stop", events)
+            self.assertNotIn("launched", events)
+            self.assertNotIn("claude_done", events)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 

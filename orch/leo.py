@@ -33,13 +33,18 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
+import signal
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from common.clock import now_iso
 
-__all__ = ["LeoVerdict", "LeoRunner", "DryLeoRunner", "LlaatLeoRunner", "Leo",
+__all__ = ["LeoVerdict", "LeoRunner", "DryLeoRunner", "LlaatLeoRunner",
+           "DirectPiLeoRunner", "Leo",
            "collect_prompt_inputs", "PROMPT_MANIFEST_NAME",
            "DELIVER_REVIEW_STAGES", "INJECT_HEAD"]
 
@@ -97,25 +102,109 @@ class DryLeoRunner:
         return {"runner": "dry", "dry": True, "verdict": self.verdict}
 
 
+def _kill_group(pid: int) -> bool:
+    """杀整个进程组（agent 用 start_new_session=True 起，自成一组）。"""
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+class DirectPiLeoRunner:
+    """leo-profile **直连**（不经 LLAAT）：走 ccswitch 的 ``deepseek-flash`` HTTP 接口。
+
+    ★ 显式例外（Leo 2026-10-17 定的，登记在此）：
+      leo-profile 的 prompt 短、要的是**秒回**，不值得排进 LLAAT 的夜间队列；
+      而 LLAAT 的 ``kind=agent`` 只认 ``pi`` / ``qwen``，装不下 ``leo-profile`` 这个身份。
+
+    ★★ 2026-10-18 18:00 修正：上一版这里起的是 **pi agent**（`pi -p --mode text`），
+      而 pi 带着 bash/read 工具面。实测 leo 审核一次 prompt 改动时，pi 把
+      `~/night/orch` 当代码库翻了起来、跑了 10 分钟还没交结论 —— 流水线卡在
+      `_guard_prompt_changes`，连第一拍都没开始。
+      leo-profile 的活是「读一段 diff / 产物，回一个 JSON 判断」，
+      **不需要任何工具**。⇒ 改成直连 OpenAI 兼容的 /chat/completions，纯文本进出。
+      这也更符合「prompt 短、要秒回」的原始理由。
+
+    安全：prompt 走请求体，stdout 不经过管道；超时由 urllib 控制。
+    """
+
+    def __init__(self, *, provider: str = "ccswitch", model: str = "deepseek-flash",
+                 base_url: str = "http://127.0.0.1:15721/v1",
+                 timeout_s: float = 180.0, root: Any = None) -> None:
+        self.provider = provider
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = float(timeout_s)
+        self.root = Path(root) if root is not None else Path(__file__).resolve().parent.parent
+
+    def run(self, prompt: str, *, kind: str, stage: Optional[int] = None) -> str:
+        import urllib.error
+        import urllib.request
+
+        body = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 2048,
+            "temperature": 0,
+            "stream": False,
+            # ★ 2026-10-18 19:35：deepseek 偶尔回一段人话而不是 JSON，
+            #   `_collect` 只能判 L-shape「回吐非 JSON」⇒ 交付层被误打回。
+            #   ccswitch 的 deepseek-flash 支持 JSON mode（实测返回合法 JSON），
+            #   在 HTTP 层强制 json_object；不改 leo-profile 的 prompt 内容。
+            "response_format": {"type": "json_object"},
+        }
+        req = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer cc-switch-local"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError("leo-profile 直连失败：%s" % exc) from exc
+        try:
+            return str(obj["choices"][0]["message"]["content"] or "")
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("leo-profile 回吐形状不合：%s" % str(obj)[:300]) from exc
+
+    def describe(self) -> Dict[str, Any]:
+        """人读：直连（非 dry），身份仍是 leo-profile（下游断言按这个字段认）。"""
+        return {"runner": "direct-http", "dry": False, "agent": "leo-profile",
+                "provider": self.provider, "model": self.model,
+                "base_url": self.base_url, "timeout_s": self.timeout_s}
+
+
 class LlaatLeoRunner:
-    """真路径（经 LLAAT 提交，不直连 pi）：leo-profile 以外部 agent 身份跑。"""
+    """经 LLAAT 提交（``agent="leo-profile"``）；**LLAAT 装不下该身份时降级直连**。"""
 
     def __init__(self, client: Any, *, src: str = "orch/leo",
-                 agent: str = "leo-profile") -> None:
+                 agent: str = "leo-profile", fallback: Any = None) -> None:
         self.client = client
         self.src = src
         self.agent = agent
+        # 缺省不降级（离线电池 / 单测的桩 client 本来就能收）；生产装配注入 DirectPiLeoRunner。
+        self.fallback = fallback
 
     def run(self, prompt: str, *, kind: str, stage: Optional[int] = None) -> str:
-        tid = self.client.submit_agent(prompt, workdir=".", agent=self.agent,
-                                       tags={"src": self.src, "kind": kind, "stage": stage})
-        task = self.client.wait(tid)
-        return str(task.get("text") or "")
+        try:
+            tid = self.client.submit_agent(prompt, workdir=".", agent=self.agent,
+                                           tags={"src": self.src, "kind": kind, "stage": stage})
+            task = self.client.wait(tid)
+            return str(task.get("text") or "")
+        except Exception as exc:                                 # noqa: BLE001
+            if self.fallback is not None and "只支持 pi / qwen" in str(exc):
+                # LLAAT 的 kind=agent 装不下 leo-profile ⇒ 走直连（见 DirectPiLeoRunner 的例外登记）
+                return self.fallback.run(prompt, kind=kind, stage=stage)
+            raise
 
     def describe(self) -> Dict[str, Any]:
         """人读：本 runner 走 LLAAT（真提交、非 dry）。"""
         return {"runner": "llaat", "dry": False, "src": self.src,
-                "agent": self.agent, "client": type(self.client).__name__}
+                "agent": self.agent, "client": type(self.client).__name__,
+                "fallback": type(self.fallback).__name__ if self.fallback else None}
 
 
 class Leo:

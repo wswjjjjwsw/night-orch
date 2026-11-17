@@ -115,14 +115,41 @@ class StageRescue:
                    "why": verdict["why"], "err": str(err)[:200],
                    "signals": _sig_dict(signals)})
 
-        # ② 拉 claude（强制 timer + 注入 prompt）
+        # ② 拉 claude（强制 timer + 注入 prompt + 故障现场）
+        #   ★ 2026-10-18：只注入「不要质疑模型能力，从工程学上解决」这一句，claude 拿不到
+        #     哪一步坏了、工作区在哪、该读哪几个账本 —— 只能从头猜。这里把机械现场一并给它：
+        #     环节、判定、错误、工作区、先读哪三个文件。注入短语**逐字保留在首行**。
+        workdir = str(cwd) if cwd is not None else (
+            str(self.staging_dir) if self.staging_dir is not None else "")
+        prompt = (
+            "%s\n\n"
+            "【故障现场】（驱动器写入，不是模型推测）\n"
+            "- 环节：n=%s（%s）\n"
+            "- 判定：%s\n"
+            "- 错误：%s\n"
+            "- 工作区：%s\n\n"
+            "【你要做什么】\n"
+            "1) 先读工作区里的 ledger.jsonl / pi-log.jsonl / rescue.jsonl，"
+            "定位「哪一步、哪个输入、哪个回执」出的错；\n"
+            "2) 从工程上修（prompt / 工具面 / 配置 / 代码），不要从模型能力上找原因；\n"
+            "3) 修完给出结论：改了什么、怎么验证、还要不要人做。\n"
+        ) % (self.inject, stage_n, stage_name, verdict["why"], str(err)[:800], workdir)
         try:
-            result = self.launcher.launch(self.inject, extra_args=extra_args, cwd=cwd)
+            result = self.launcher.launch(prompt, extra_args=extra_args, cwd=cwd)
         except ClaudeLaunchError as exc:
             self._log({"event": "launch_failed", "stage": stage_n, "error": str(exc)})
             return StageRescueOutcome(down=True, why=verdict["why"], stopped=True,
                                       launched=False, timed_out=False,
                                       inject_ok=False, checks=0)
+
+        # ③ dry / 未真起进程 ⇒ 不记 launched（账本必须诚实：没拉就是没拉）
+        if not getattr(result, "started", False):
+            self._log({"event": "launch_skipped", "stage": stage_n,
+                       "why": verdict["why"], "launcher": type(self.launcher).__name__})
+            return StageRescueOutcome(
+                down=True, why=verdict["why"], stopped=True, launched=False,
+                timed_out=False, inject_ok=(self.inject in result.injected_prompt),
+                checks=0, result=result)
 
         # ③ timer 心跳落盘（每 interval 一次；§2.10）
         self._log({"event": "launched", "stage": stage_n, "why": verdict["why"],
@@ -139,7 +166,7 @@ class StageRescue:
         return StageRescueOutcome(
             down=True, why=verdict["why"], stopped=True, launched=result.started,
             timed_out=result.timed_out,
-            inject_ok=(result.injected_prompt == self.inject),
+            inject_ok=(self.inject in result.injected_prompt),
             checks=int(result.checks), result=result)
 
     # ── 内部 ─────────────────────────────────────────────────────────────

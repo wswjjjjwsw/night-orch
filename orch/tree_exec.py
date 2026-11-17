@@ -21,6 +21,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from orch.paths import resolve_run_dir
 from orch.executor import (
     EXIT_DONE, EXIT_ENV, EXIT_JUDGE, EXIT_SHAPE, EXIT_TIMEOUT,
     ST_ABORT, ST_ENV, ST_OK, ST_REWORK, StageContext, StageResult)
@@ -123,10 +124,21 @@ class TreeExecutor:
 
     # ── 内部 ─────────────────────────────────────────────────────────────
     def _run_dir(self, spec: "StageSpec", ctx: StageContext) -> Path:
+        # ★ 走 orch.paths.resolve_run_dir：模板里的 staging/ 前缀按「工作区根」解释，
+        #   ORCH_STAGING_ROOT 一改，tree 的运行目录跟着搬，不会留在仓库里。
         tmpl = spec.tree.run_dir or f"staging/{ctx.req_id}/tree-{spec.n}"
-        rel = tmpl.format(req_id=ctx.req_id, n=spec.n)
-        p = Path(rel)
-        return p if p.is_absolute() else (ctx.root / p)
+        base = resolve_run_dir(ctx.root, tmpl, ctx.req_id, spec.n)
+        # ★ 定向回环：审核/仲裁已落盘、而旧 tree-s3/state.json 还在时，内核会
+        #   「载入旧树并直接收工」，根本不会重做 must_fix。回环必须换一个全新 run_dir，
+        #   让内核从 root 重新长树；旧目录保留（不删，可回溯）。
+        try:
+            has_feedback = bool(list(ctx.staging_dir.glob("review-*.json"))) or                 (ctx.staging_dir / "arbitration.jsonl").exists()
+            if has_feedback and (base / "state.json").exists():
+                import time as _time
+                return base.with_name(base.name + "-rework-" + str(int(_time.time())))
+        except OSError:
+            pass
+        return base
 
     def _gather_inputs(self, spec: "StageSpec", ctx: StageContext) -> List[Path]:
         files: List[Path] = []

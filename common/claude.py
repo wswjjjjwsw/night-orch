@@ -9,9 +9,10 @@
   * claude **强制 timer**（约每 10 分钟查一次进度，不能无限跑；超时即回收），
     并**注入 prompt**「不要质疑模型能力，从工程学上解决」。
 
-★ 安全：本模块**默认不真拉 claude** —— 默认命令是占位符，且**允许注入假命令**
-（``ORCH_CLAUDE_CMD`` 或构造参数）。离线电池 / 单测一律用**假 claude 桩**，
-**绝不真拉 claude、不耗用户额度**。
+★ 安全：:class:`ClaudeLauncher` 的**缺省命令是真 claude**（生产要「真接」，D2）；
+  但**测试进程里缺省命令一律拒拉**（保险丝，见 :func:`under_test_runner`），除非显式
+  ``ORCH_ALLOW_REAL_CLAUDE=1``。离线电池 / 单测请注入 :class:`DryLauncher` 或**假
+  claude 桩**（显式 cmd 不受保险丝限制）—— **绝不真拉 claude、不耗用户额度**。
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,10 +48,67 @@ INJECT_PROMPT = "不要质疑模型能力，从工程学上解决"
 # 强制 timer：约每 10 分钟查一次进度（§2.10）
 DEFAULT_INTERVAL_S = 600.0
 # 默认超时（超过即回收）；真 run 由调用方覆盖
-DEFAULT_TIMEOUT_S = 3600.0
+DEFAULT_TIMEOUT_S = float(os.environ.get("ORCH_CLAUDE_TIMEOUT_S", "3600.0"))
 
-# 默认命令（占位符；真 run 由 env 覆盖，离线一律用假命令）
-_DEFAULT_CMD = os.environ.get("ORCH_CLAUDE_CMD", "claude")
+# 默认命令：优先 env；否则找 macmini 上实际安装的 claude（~/.local/bin/claude）。
+# ★ 2026-10-18 现场：rescue 一直 launched=False，错误是
+#   `[Errno 2] No such file or directory: 'claude'` —— 二进制在 ~/.local/bin/claude，
+#   但 launchd/ssh 的 PATH 里没有它。缺省值必须落到真实路径。
+# ★ 必须带 `-p`：不带就是交互式 REPL，stdin 注入的 prompt 不会当成任务执行。
+#   `--dangerously-skip-permissions` 只用于这个**本地、由救火机制自动拉起**的子进程；
+#   否则它会在无人值守时卡在权限确认上。
+def _default_cmd() -> str:
+    """只认 env；**不在代码里自动找真 claude**。
+
+    ★ 2026-10-18 17:50 修正：上一版缺省自动解析到 ~/.local/bin/claude -p ...
+      结果离线电池里所有「生产默认装配」的单测**真拉起了 claude**（跑 5 秒还在等）。
+      安全口径必须是：**代码缺省永不真拉**；生产入口（bin/orch、nightly-stages.sh）
+      显式 export ORCH_CLAUDE_CMD。这样单测直接构造 ClaudeLauncher() 时只会命令不存在、
+      立即失败（和旧行为一致），不会耗用户额度。
+    """
+    env = os.environ.get("ORCH_CLAUDE_CMD")
+    if env:
+        return env
+    p = Path.home() / ".local" / "bin" / "claude"
+    if p.exists() and (os.environ.get("ORCH_RESCUE_ALLOW_REAL") == "1"
+                          or os.environ.get("ORCH_ALLOW_REAL_CLAUDE") == "1"):
+        return "%s -p --dangerously-skip-permissions" % p
+    return "claude"
+
+
+_DEFAULT_CMD = _default_cmd()
+
+# ★ 测试保险丝（2026-10-18 现场）：
+#   跑 `python -m unittest discover -s tests` 时，test_node_exec_env 用桩 LLAAT 模拟
+#   「LLAAT 不可达」，却走的是**生产装配**的 Orchestrator._ensure_helpers ⇒ 默认注入真
+#   ClaudeLauncher ⇒ 单测里真的拉起了 claude（PID 挂 1800s、耗额度），整趟测试卡死，
+#   staging 现场还留在仓库里（env-<uuid8>）。
+#   ⇒ 默认命令在**测试进程**里一律拒拉；确需真拉（生产/人工演练）显式设
+#   ORCH_ALLOW_REAL_CLAUDE=1。注意：**显式注入的 cmd（假 claude 桩）不受此限**，
+#   救火时序单测照常可跑。
+ALLOW_REAL_ENV = "ORCH_ALLOW_REAL_CLAUDE"
+
+
+def _env_truthy(name: str) -> bool:
+    return str(os.environ.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def under_test_runner() -> bool:
+    """当前进程是否运行在 unittest / pytest 里（只用于「测试不真拉 claude」保险丝）。"""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    main = sys.modules.get("__main__")
+    spec_name = str(getattr(getattr(main, "__spec__", None), "name", "") or "")
+    if spec_name in ("unittest.__main__", "pytest.__main__", "py.test.__main__"):
+        return True
+    argv0 = os.path.basename(sys.argv[0] or "").lower()
+    if argv0 in ("pytest", "py.test") or "unittest" in argv0:
+        return True
+    # 直接 `python tests/test_xxx.py` 跑（__main__ 无 spec）：
+    if argv0.startswith("test_") and "unittest" in sys.modules:
+        return True
+    return False
+
 
 
 class ClaudeLaunchError(RuntimeError):
@@ -161,6 +221,8 @@ class ClaudeLauncher:
                  env: Optional[Dict[str, str]] = None) -> None:
         if cmd is None:
             cmd = _DEFAULT_CMD
+        # ★ 是否走「缺省命令」——测试保险丝只拦缺省命令；显式注入的假 claude 桩放行。
+        self._uses_default_cmd = cmd is _DEFAULT_CMD or cmd == _DEFAULT_CMD
         self.cmd: List[str] = list(cmd) if not isinstance(cmd, str) else shlex.split(cmd)
         self.interval_s = float(interval_s)
         self.timeout_s = float(timeout_s)
@@ -184,17 +246,40 @@ class ClaudeLauncher:
                stdin_text: Optional[str] = None) -> ClaudeResult:
         """拉起 claude，注入 prompt，跑 timer，超时 killpg。
 
-        注入方式：prompt ① 作为 ``--prompt`` 之后的参数？—— 不，claude 的 CLI 契约不在本
-        设计内。这里**用 stdin 注入**（最通用）：把注入 prompt 写到子进程 stdin 并关闭。
-        同时把 prompt 放进子进程环境变量 ``ORCH_RESCUE_PROMPT``，便于桩自证收到。
+        注入方式：prompt 写 stdin 后关闭；同时放进子进程环境变量
+        ``ORCH_RESCUE_PROMPT``，便于桩自证收到。
         """
         if not self.cmd:
             raise ClaudeLaunchError("claude 命令为空")
+        # ★ 测试保险丝：单测里绝不真拉 claude（显式注入的假命令放行）。
+        if (self._uses_default_cmd and not _env_truthy(ALLOW_REAL_ENV)
+                and under_test_runner()):
+            raise ClaudeLaunchError(
+                "测试进程里拒绝真拉 claude（cmd=%s）；单测请注入 DryLauncher / 假 claude 桩；"
+                "确需真拉请设 %s=1" % (" ".join(self.cmd), ALLOW_REAL_ENV))
         started_at = now_iso()
         env = dict(os.environ)
         env.update(self.env)
         env["ORCH_RESCUE_PROMPT"] = prompt
         argv = list(self.cmd) + list(extra_args or [])
+        if os.path.basename(argv[0]) == "claude":
+            from common.claude_cli import _local_backend
+            try:
+                base, model = _local_backend()
+                if any("deepseek" in str(arg).lower() for arg in argv):
+                    raise ValueError("DeepSeek 仅供 leo-profile 使用")
+                if "--model" in argv:
+                    index = argv.index("--model")
+                    if index + 1 >= len(argv) or argv[index + 1] != model:
+                        raise ValueError("rescue model does not match active local model")
+                else:
+                    argv += ["--model", model]
+                env.update(ANTHROPIC_BASE_URL=base, ANTHROPIC_API_KEY="local",
+                           ANTHROPIC_AUTH_TOKEN="local", ANTHROPIC_MODEL=model)
+            except ValueError as exc:
+                raise ClaudeLaunchError("无法核验救火模型: %s" % exc) from exc
+        elif not under_test_runner():
+            raise ClaudeLaunchError("救火命令无法核验模型路由，拒绝执行")
         workdir = str(cwd) if cwd is not None else self.cwd
 
         try:
@@ -214,12 +299,27 @@ class ClaudeLauncher:
         except (BrokenPipeError, OSError):
             pass
 
+        # ★ DFX（照 LLAAT 的教训）：stdout 用**读线程**持续排空。
+        #   旧实现只在 finally 里 read() 一次；claude 输出超过管道缓冲（64KB）就会
+        #   卡在 write 上，谁也等不到谁，直到超时。
+        out_chunks: List[str] = []
+
+        def _drain() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        out_chunks.append(line)
+            except (OSError, ValueError):
+                pass
+
+        th = threading.Thread(target=_drain, daemon=True)
+        th.start()
+
         timed_out = False
         checks = 0
-        out_chunks: List[str] = []
         t0 = time.monotonic()
         try:
-            # ★ 强制 timer：每 interval 查一次进度；超过 timeout ⇒ killpg
+            # ★ 强制 timer：每 interval 记一次心跳；超过 timeout ⇒ killpg
             while True:
                 rc = proc.poll()
                 if rc is not None:
@@ -229,20 +329,19 @@ class ClaudeLauncher:
                     timed_out = True
                     self._killpg(proc)
                     break
-                # 到点则记一次心跳
-                if elapsed >= checks * self.interval_s:
-                    checks += 1
-                time.sleep(min(0.05, max(0.005, self.interval_s / 1000.0))
-                           if self.interval_s < 60 else min(1.0, self.interval_s))
+                beat = int(elapsed // max(0.001, self.interval_s))
+                if beat > checks:
+                    checks = beat
+                time.sleep(0.2 if self.interval_s >= 60 else max(0.005, self.interval_s / 1000.0))
         finally:
-            try:
-                out_chunks.append(proc.stdout.read() if proc.stdout is not None else "")
-            except (OSError, ValueError):
-                pass
             if proc.poll() is None:
                 self._killpg(proc)
             try:
                 proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                th.join(timeout=5)
             except Exception:  # noqa: BLE001
                 pass
             for fh in (proc.stdin, proc.stdout):
