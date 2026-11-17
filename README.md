@@ -23,38 +23,21 @@ orch.cli（Python，单进程）          ← 编排层
 
 ```
 ~/night/orch/
-├── stages.yaml        ★ 外层唯一真源（环节清单 + prompt 引用 + 形态）
-├── orch/              外层编排 Python 包
-│   ├── decl.py          读 YAML + 校验 + StageSpec + covers（含 without() 逐单去环节）
-│   ├── req.py           逐单需求读取（REQ/<req_id>.md：首行本体 + 白名单覆盖指令）
-│   ├── ledger.py        事件溯源账本（append + 派生视图 + 三态读）
-│   ├── orchestrator.py  薄编排器（算 N + 分派 + 推进 + 冻结/交付尾段）
-│   ├── executor.py      统一接口 StageExecutor + StageResult + dispatch
-│   ├── node_exec.py     form=node 执行器（经 LLAAT 一拍）
-│   ├── tree_exec.py     form=tree 执行器（★ 起 kernel/bin/tree 子进程）
-│   ├── gate.py          收口闸（0 过 / 1 判据不过 / 2 材料错）
-│   ├── promptasm.py     五层装配（L0..L4，默认预算 ≤4000 字）
-│   ├── rerun.py         断点重跑（rerun --from <n>；重跑域覆盖主域 + 交付层）
-│   ├── rescue.py        环节级救火（常开；默认注入真 ClaudeLauncher）
-│   ├── arb.py           冲突裁决链 + 定向回环（arbitration.jsonl）
-│   ├── leo.py           leo-profile 终审（默认注入 LlaatLeoRunner；prompt 改动审核）
-│   └── cli.py           入口 run/rerun（★ 互斥锁 fcntl.flock 在此，不在 shell）
-├── common/            共享叶子包（LLAAT 客户端 / pi 日志 / 时钟 / claude 拉起）
-│   ├── llaat.py         资源层客户端（排队/并发闸/机械判据/依赖/窗口）
-│   ├── pi_log.py        pi 侧日志（每拍耗时/产出/工具调用/失败数）
-│   ├── claude.py        救火「拉 claude + timer」共用封装（默认可注入真/假 launcher）
-│   └── clock.py         时钟（唯一口径：ISO 8601）
-├── kernel/            内层逻辑树内核（role.yaml 唯一真源；被外层以 bin/tree 子进程调起）
-├── prompts/           外层各环节 prompt 正文（YAML 只引用，不内嵌）
-│   └── knowledge/       l3 知识层
-├── bin/orch           零逻辑启动器（仅 exec）
-├── nightly-stages.sh  夜间点火壳（零逻辑：仅补 PATH + exec；加锁在 orch/cli.py）
-├── scripts/           工具脚本（含 _legacy 迁移：只写不跑、默认 dry-run）
-├── docs/              架构文档 + 类图 + 时序图
-├── tests/             离线电池（stdlib unittest）
-├── requirements.txt   运行时依赖（只 PyYAML）
-├── runs/ · staging/   运行目录
-└── _legacy/           旧件留档位（只挪不删、可恢复）
+├── src/design_system/   六层纵向架构（详见 docs/ARCHITECTURE-V2.md）
+│   ├── contracts/       L0 合同/端口/纯常量
+│   ├── infrastructure/  L1 Journal/存储/LLAAT/Claude/进程/配置加载
+│   ├── kernel/          L2 逻辑树内核（只依赖 L0）
+│   ├── cognition/       L3 认知策略（计划/派发/收束/上下文/审查）
+│   ├── orchestration/   L4 设计流程/阶段执行/交付/局部返工
+│   └── entrypoints/     L5 CLI/公开合同接入/依赖组装
+├── config/              流程/角色/扩展配置
+├── prompts/             orchestration（外层） / cognition（树 role）
+├── data/req/            运行输入数据
+├── tests/               离线电池 + 分层负例
+├── tools/               检查器与演练脚本
+├── bin/orch  bin/tree   零逻辑启动器
+├── docs/                架构与迁移证据
+└── requirements.txt     运行时依赖（只 PyYAML + 测试用 pytest）
 ```
 
 ## 逐单覆盖（per-req）
@@ -96,19 +79,19 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ```bash
 # 打印环节域与每环节 form/covers（唯一真源自检）
-.venv/bin/python3 -m orch.decl stages.yaml
+PYTHONPATH=src .venv/bin/python3 -m design_system.infrastructure.storage.stages_loader config/stages.yaml
 
 # 经零逻辑启动器
 bin/orch decl stages.yaml
 
 # 账本 append/读回 自检
-.venv/bin/python3 -m orch.ledger selftest
+PYTHONPATH=src .venv/bin/python3 -m design_system.infrastructure.journal.stage_ledger selftest
 
 # LLAAT 只读连通性自检（不直连 pi）
-.venv/bin/python3 -m common.llaat --stats
+PYTHONPATH=src .venv/bin/python3 -m design_system.infrastructure.execution.llaat --stats
 
 # 离线电池
-.venv/bin/python3 -m unittest discover -s tests -v
+PYTHONPATH=src .venv/bin/python3 -m unittest discover -s tests -v
 ```
 
 ## 硬约束（违反即返工）
@@ -120,7 +103,7 @@ bin/orch decl stages.yaml
 2. **必须对接 LLAAT**（排队/并发闸/机械判据/依赖/窗口），**不直连 pi**。
 3. **模型只有 bonsai**（`bonsai2-27b-mlx-2bit`）；max_token 32k 安全 / 64k 够呛。
 4. **只新建，不搬迁**：`~/night/orch/` 是新根；旧件原位不动；`_legacy/` 迁移**只写不跑**。
-5. 分层铁律：外层不 import 内核内部模块（只经 `bin/tree` 子进程）；内核不 import 外层；二者共用 `common/`。
+5. 分层铁律：L0–L5 只能向下依赖；L2–L4 不 import L1 实现（经 L0 端口由 L5 注入）；L4 只经 `bin/tree` 子进程使用内核。检查器 `tools/check_layers.py` 必须 0 违规。
 
 ## 进度
 

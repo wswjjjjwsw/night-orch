@@ -7,41 +7,48 @@
 ## 0. 一句话结构
 
 ```
-bin/orch            零逻辑启动器（补 PYTHONPATH → exec orch.cli）
-nightly-stages.sh   夜间点火壳（零逻辑：仅补 PATH + exec；加锁在 orch/cli.py 的 fcntl.flock）
-stages.yaml         外层唯一真源（十二环节；form 是唯一分派依据）
-prompts/            外层 prompt 正文（L0..L4 五层装配取材）
-orch/               外层包（薄编排器 + 统一执行器 + 闸 + 救火/仲裁/leo 终审）
-kernel/             内层逻辑树内核（role.yaml 唯一真源；被外层以 bin/tree 子进程调起）
-common/             共享叶子包（clock / llaat / pi_log / claude）
-docs/               架构 / 类图 / 时序图
-tests/              离线电池 + 单测（★ 全离线：桩 LLAAT + 桩 tree）
-runs/ staging/      运行目录（staging/<req>/ 是外层账与产物）
-_legacy/            旧件留档（只挪不删、可恢复）
+src/design_system/      六层纵向架构（详见 docs/ARCHITECTURE-V2.md）
+  contracts/            L0 合同/端口/纯常量
+  infrastructure/       L1 Journal/存储/LLAAT/Claude/进程/配置加载
+  kernel/               L2 逻辑树内核（只依赖 L0；策略/存储由 L5 注入）
+  cognition/            L3 认知策略（计划/派发/收束/上下文/审查）
+  orchestration/        L4 设计流程/阶段执行/交付/局部返工
+  entrypoints/          L5 CLI/公开合同接入/依赖组装
+config/                 流程/角色/扩展配置
+prompts/orchestration/  外层环节 prompt（L4 使用）
+prompts/cognition/      树 role 方法文件（L3/L2 策略使用）
+data/req/               运行输入数据（与源码隔离）
+bin/orch bin/tree       零逻辑启动器
+tools/                  检查器与演练脚本
+tests/                  离线电池 + 分层负例
 ```
+
+分层规则唯一真源：各层目录下的 `layer.json`；机械检查：
+`PYTHONPATH=src python3 tools/check_layers.py`（0 违规才可提交）。
 
 ## 1. 分层铁律（违反即返工）
 
-- **外层不 import 内核内部模块** —— 只经 `kernel/bin/tree` **子进程**；内核不 import 外层；
-  二者**共用** `common/`（叶子包）。
-- **shell 只允许零逻辑启动器**（`bin/orch`、`kernel/bin/tree`、`nightly-stages.sh`）：
+- **六层依赖只能向下**：L5 → L4 → L3 → L2 → L0；L1 只被 L5 组装。
+  L2–L4 不得 import L1 具体实现（I/O 经 L0 端口，由 L5 注入）；L0 不依赖任何层。
+- **L4 不 import 内核内部模块** —— 只经 `bin/tree` **子进程**；内核不 import L4/L5。
+- **shell 只允许零逻辑启动器**（`bin/orch`、`bin/tree`、`nightly-stages.sh`）：
   仅「补 PATH + `exec`」，**不写条件 / 循环 / 函数 / 字符串处理 / 业务逻辑 / 加锁**
-  （加锁在 Python：`orch/cli.py` 用 stdlib `fcntl.flock`——macOS 无 util-linux 的 flock 命令）。
+  （加锁在 Python：`entrypoints/cli/orch.py` 用 stdlib `fcntl.flock`）。
 - **一切模型调用经 LLAAT**（排队 / 并发闸 / 机械判据 / 依赖 / 窗口）转线性；**绝不直连 pi**。
-  `common/llaat.py` 与 `kernel/llm.py` 里**不许出现** `subprocess`/`Popen`/`node/bin/pi`/`import pi`。
-  **★ 唯一例外（Leo 2026-10-17 批准，登记在此）**：`orch/leo.py` 的 `DirectPiLeoRunner`。
-  leo-profile 的 prompt 短、要的是秒回；而 LLAAT 的 `kind=agent` 只认 `pi`/`qwen`，
-  装不下 `leo-profile` 这个身份（旧实现在每次 run 都打一行「只支持 pi / qwen」，等于从没真跑过）。
-  该 runner 直连 `ccswitch/deepseek-flash`，只在 LLAAT **明确拒收该身份时**降级启用。
+  `infrastructure/execution/llaat.py` 与 `model_gateway.py` 里**不许出现**
+  `subprocess`/`Popen`/`node/bin/pi`/`import pi`。
+  **★ 唯一例外（Leo 2026-10-17 批准，登记在此）**：`infrastructure/execution/leo.py` 的
+  `DirectPiLeoRunner`（直连 `ccswitch/deepseek-flash`，仅在 LLAAT 明确拒收该身份时降级）。
 - **模型**：流水线各环节 = 按 8091 **逐次探测**的实服役模型（现在 `bonsai2-27b-mlx-2bit`），
-  禁止写死某个模型名（2026-10-17 删掉了写死 qwen3.6 的 `DEFAULT_MODEL_ID`）；
-  **leo-profile 例外** = `ccswitch/deepseek-flash`。thinking 一律 `off` 或 `low`。
-- **时间一律 ISO 8601**（只用 `common.clock`）。
+  禁止写死某个模型名；**leo-profile 例外** = `ccswitch/deepseek-flash`。
+  thinking 一律 `off` 或 `low`。
+- **时间一律 ISO 8601**（只用 `contracts/timeutil.py`）。
 - **绝不落 `~/.pi/agent`**（pi 生产目录）；pi 配置面一律在 `<run>/pi-agent/`。
+- **提交前必须** `PYTHONPATH=src python3 tools/check_layers.py` 为 0 违规。
 
 ## 2. 唯一真源与「只增事件流」
 
-- 外层真源 `stages.yaml`；内层真源 `kernel/role.yaml`。**二者互不写**。
+- 外层真源 `config/stages.yaml`；内层真源 `config/roles.yaml`。**二者互不写**。
 - `ledger.jsonl`（外层）/ `state.json` + `*.jsonl`（内核）**只增**；派生视图可重算；
   编排器**只读 ledger** ⇒ 天然支持断点重跑。
 - 四契约键名**逐字**：`merge{去向/reply/未决/下一批要点/切分目标/uncovered/对审计发现}`、
@@ -80,16 +87,16 @@ _legacy/            旧件留档（只挪不删、可恢复）
 ## 6. 常用命令
 
 ```sh
-.venv/bin/python3 -m orch.decl stages.yaml          # 打印环节域 / form / covers
+PYTHONPATH=src .venv/bin/python3 -m design_system.infrastructure.storage.stages_loader config/stages.yaml
 bin/orch run --req-id demo                         # 跑编排主循环（真机经 LLAAT）
 bin/orch rerun --req-id demo --from 3              # 断点重跑（只重跑未 verified）
-.venv/bin/python3 -m unittest discover -s tests    # 全套离线测试
-.venv/bin/python3 scripts/demo_t05.py              # T05 A 组（离线）验收复跑
-.venv/bin/python3 scripts/smoke_t05.py             # T05 B 组真机 smoke（触闭窗/排队即停）
+PYTHONPATH=src .venv/bin/python3 -m unittest discover -s tests    # 全套离线测试
+PYTHONPATH=src .venv/bin/python3 tools/demo_t05.py              # T05 A 组（离线）验收复跑
+PYTHONPATH=src .venv/bin/python3 tools/smoke_t05.py             # T05 B 组真机 smoke（触闭窗/排队即停）
 ```
 
 
-## 7 · 2026-10-18 修复记录（改动前先读这一节）
+## 7 · 2026-10-18 修复记录（改动前先读这一节；下列路径为重构前旧路径，现行结构见 §0 与 docs/ARCHITECTURE-V2.md）
 
 > 背景：探索系统在环节 0 连败 42 次后仍无产物；根因是 **OOM + 工具面 + 取值域**，
 > 不是模型选型。以下改动已落盘并有离线电池覆盖（290 tests OK）。
