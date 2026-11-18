@@ -126,3 +126,32 @@ bin/orch rerun --req-id <id> [--from N] [--dry-run] [-v]         # 断点重跑�
 ```
 
 退出码：`0` 成功 / `1` 需人 / `2` 用法材料 / `3` 环境 / `4` 未走完。
+
+## ReAct 迭代基线（2026-11-18）
+
+**现成系统 = `~/mini/react-run/`**（mini 本机；LLAAT `workload=react`）
+
+| 组成 | 文件 |
+|---|---|
+| 四段循环 决策→执行→验收→学习 | `react_v3.py` |
+| 轻量版（纯文本验收） | `light_react_v2.py` |
+| 角色调用（judge/health/opportunity/arbitrate） | `leo_profile_cli.py` → `~/night/leo-profile-runtime/leo_runtime.py` |
+| LLAAT 执行包装（role=`document_execute`） | `role_wrapper.py` |
+| 状态 / 知识 | `loop_state.json` / `leo_knowledge.txt` |
+| 能力边界 | `TOOLS.md` |
+
+最后一次 LLAAT `workload=react`：2026-11-08 18:39 UTC，当前未在跑。
+机会层（找活/排队）另有更新的一条链在 MacBook worktree
+`react-opportunity-v0/react/`（入口 `python3 -m react.supervisor`）。
+
+### 已拍板（2026-11-18）
+
+1. **决定账本落执行侧**：`~/mini/react-run/decisions.jsonl`，append-only，一条一轮；
+   orch 只读汇总，**不复制第二份真相**（不落 `data/` 或 `runs/`）。
+2. **影子对照默认采样率 = 1/10**：`REACT_SHADOW_RATE=0.1`；
+   怀疑某类活判轻时临时调到 `1.0`；设 `0` 关闭（阴性测试要求此时必须 0 次对照）。
+3. **自供料（健康 + meta 任务）走 leo-profile**：
+   `leo_profile_cli.ask(mode="health")` 扫健康、`mode="opportunity"` 产 meta 任务；
+   产出物只进待审队列，不自派。
+
+迭代草案：`docs/react-iterative-draft-v1.md`。
