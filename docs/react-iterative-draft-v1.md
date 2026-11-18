@@ -217,7 +217,38 @@ ssh macmini 'cd ~/night/orch && PYTHONPATH=src .venv/bin/python3 tools/check_lay
 | B3 五问 + 影子 | ✅ | `sizing.py` | 五问字段校验；`should_shadow` 对 `(task_id, round)` 稳定可复现；rate=0 恒 0、rate=1 恒 1 |
 | B4 自供料 | ✅ | `selfsupply.py` | health / meta 走 `leo_profile_cli.ask`；无 `because` 直接拒收；只写 `pending.jsonl`，不执行 |
 
-离线测试：**39 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次），其中 9 项覆盖循环本体（四类出口、刹车、落账幂等、任务配置）。
+离线测试：**44 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次），其中 12 项覆盖循环本体（四类出口、刹车、落账幂等、任务配置、选择器清洗）。
+
+### 真实跑通（2026-11-18 11:10–11:20）
+
+用本地冒烟表单（`http://127.0.0.1:8765/form.html`，两个必填项）跑真实链路，模型走 LLAAT（白天可用，**不需要夜间窗口**）：
+
+```
+Round 1  姓名=张三   fill   验收通过
+Round 2  性别=男     select 验收通过
+Round 3  无红字 → 已是最后 section → NOOP → 任务完成
+共跑 3 轮，已填：['姓名', '性别']
+```
+
+账本 `check`：`total=3 / duplicates=0 / round_gaps=0 / outcomes={PASS:2, NOOP:1}`。
+
+真实任务 `cgn-campus-fill` 也跑了：发现 **p7 已不存在**（该 space 只有 p1，且是"新标签页"），
+系统把它记成 `FAILED / switch_section_failed` 并刹停，而不是像旧代码那样吞成"无红字"。
+
+### 真跑暴露并修掉的问题
+
+| 问题 | 修法 |
+|---|---|
+| ego-browser 路径写死 `0.6.2.5`，实际已升到 `0.6.3.14` | 改用 `Versions/Current/Helpers/ego-browser` |
+| 快照失败被当成"无红字" | `snapshot_ok()` + `snapshot_failed` 判失败 |
+| 切 section 异常被 `except: pass` 吞掉 | 记 `FAILED / switch_section_failed`，且失败轮不许判完成 |
+| 选择器里的双引号拼坏 JS | 选择器/值统一 `json.dumps` 转义 |
+| 模型输出 `css:select[ref='36']` 这类非法选择器 | `normalize_selector()` 清洗 + select 按"含目标 option"回退 |
+| 下拉框用 click/fill 操作 | 新增 `select` 工具，且只认真正的 `<select>` |
+| 任务页需要先打开 | 任务配置新增 `start_url`，仅首轮 goto |
+| 冒烟跑污染正式账本/状态 | `REACT_DECISIONS` / `REACT_STATE` 环境变量隔离 |
+
+改动已提交到 `~/mini` 仓库：`26aba2b`（`react-run/` 原本未被跟踪，本次一并纳入）。
 
 改动前备份：`react_v3.py.bak-20261118-decisions`、`TOOLS.md.bak-20261118-decisions`。
 
