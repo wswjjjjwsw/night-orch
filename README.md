@@ -157,5 +157,5 @@ bin/orch rerun --req-id <id> [--from N] [--dry-run] [-v]         # 断点重跑�
 迭代草案：`docs/react-iterative-draft-v1.md`。
 
 **进度（2026-11-18）**：B0–B4 代码已落地在 `~/mini/react-run`（`decisions.py` / `priority.py` / `brakes.py` /
-`sizing.py` / `selfsupply.py` / `tasks/cgn-campus-fill.json`），37 项离线单测全绿；
+`sizing.py` / `selfsupply.py` / `tasks/cgn-campus-fill.json`），39 项离线单测全绿；
 真实一轮与真实模型调用待夜间窗口。**架构边界变更（含层归属）仍需架构评审，执行者不得自行调整。**

@@ -213,11 +213,11 @@ ssh macmini 'cd ~/night/orch && PYTHONPATH=src .venv/bin/python3 tools/check_lay
 | B0 基线复核 | ✅ | — | LLAAT `/health` ok（`window_open=false`，夜间窗口外）；`role_wrapper` / `react_v3` 均可导入 |
 | B1 决定账本 | ✅ | `decisions.py` | 4 个出口（NOOP/PASS/REWORK/FAILED）均落账；`(task_id, round)` 幂等；`dropped` 记录"其余红字排队"；`check` 能报缺轮/重复/恒空 |
 | 任务外置 | ✅ | `tasks/cgn-campus-fill.json` | `REACT_TASK` 切换；未知任务回退默认且 `page=p7` 不变 |
-| B2 优先级 + 刹车 | ✅ | `priority.py` / `brakes.py` | 算分确定性、频率阈值跳变、健康类硬覆盖、被砍次数加分；四条刹车线接入主循环，`cost.brake` 落账 |
+| B2 优先级 + 刹车 | ✅ | `priority.py` / `brakes.py` | 算分确定性、频率阈值跳变、健康类硬覆盖、被砍次数加分；四条刹车线接入 `run_loop`，`cost.brake` 落账（含 `no_new_work` / `same_error_twice` 两条端到端桩测） |
 | B3 五问 + 影子 | ✅ | `sizing.py` | 五问字段校验；`should_shadow` 对 `(task_id, round)` 稳定可复现；rate=0 恒 0、rate=1 恒 1 |
 | B4 自供料 | ✅ | `selfsupply.py` | health / meta 走 `leo_profile_cli.ask`；无 `because` 直接拒收；只写 `pending.jsonl`，不执行 |
 
-离线测试：**37 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次）。
+离线测试：**39 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次），其中 9 项覆盖循环本体（四类出口、刹车、落账幂等、任务配置）。
 
 改动前备份：`react_v3.py.bak-20261118-decisions`、`TOOLS.md.bak-20261118-decisions`。
 
