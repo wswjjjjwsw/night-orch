@@ -157,13 +157,14 @@ bin/orch rerun --req-id <id> [--from N] [--dry-run] [-v]         # 断点重跑�
 迭代草案：`docs/react-iterative-draft-v1.md`。
 
 **进度（2026-11-18）**：B0–B4 代码已落地在 `~/mini/react-run`（`decisions.py` / `priority.py` / `brakes.py` /
-`sizing.py` / `selfsupply.py` / `tasks/*.json`），**44 项离线单测全绿**（macmini 3.9 与 MacBook 3.13 各跑一次）。
+`sizing.py` / `selfsupply.py` / `tasks/*.json`），**45 项离线单测全绿**（macmini 3.9 与 MacBook 3.13 各跑一次）。
 
 **真实链路已跑通**（11:10–11:20；白天直连 LLAAT `workload=react` 正常，不需要夜间窗口）：
 本地 smoke 表单 3 轮 `PASS / PASS / NOOP`，账本 `total=3 / duplicates=0 / round_gaps=0 / outcomes={PASS:2, NOOP:1}`。
-真跑暴露并修掉 9 类静默失败：ego 版本路径漂移、空快照被当成无错、section 切换异常被吞、参数引号未转义、
-模型生成伪选择器 `css:select[ref=N]`、下拉框被当输入框 fill、缺 `start_url`、任务与状态路径未外置。
+真跑暴露并修掉 10 类静默失败：ego 版本路径漂移、空快照被当成无错、section 切换异常被吞、参数引号未转义、
+模型生成伪选择器 `css:select[ref=N]`、下拉框被当输入框 fill、缺 `start_url`、任务与状态路径未外置、
+`page label not found` 未判为快照失败（缺页时误报"section 完成"）。
 
-**唯一遗留**：`cgn-campus-fill` 配置仍指向 `p7`，该 space 现在只有 `p1`（新标签页），
+**唯一遗留**：`cgn-campus-fill` 配置仍指向 `p7`，该 space 现在只有 `p1`，已被冒烟页占用，
 需要真实表单页 URL 或浏览器现场状态才能跑真任务；框架侧不阻塞。
 **架构边界变更（含层归属）仍需架构评审，执行者不得自行调整。**

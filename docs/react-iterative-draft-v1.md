@@ -217,7 +217,7 @@ ssh macmini 'cd ~/night/orch && PYTHONPATH=src .venv/bin/python3 tools/check_lay
 | B3 五问 + 影子 | ✅ | `sizing.py` | 五问字段校验；`should_shadow` 对 `(task_id, round)` 稳定可复现；rate=0 恒 0、rate=1 恒 1 |
 | B4 自供料 | ✅ | `selfsupply.py` | health / meta 走 `leo_profile_cli.ask`；无 `because` 直接拒收；只写 `pending.jsonl`，不执行 |
 
-离线测试：**44 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次），其中 12 项覆盖循环本体（四类出口、刹车、落账幂等、任务配置、选择器清洗）。
+离线测试：**45 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次），其中 13 项覆盖循环本体（四类出口、刹车、落账幂等、任务配置、选择器清洗、页面丢失）。
 
 ### 真实跑通（2026-11-18 11:10–11:20）
 
@@ -232,8 +232,17 @@ Round 3  无红字 → 已是最后 section → NOOP → 任务完成
 
 账本 `check`：`total=3 / duplicates=0 / round_gaps=0 / outcomes={PASS:2, NOOP:1}`。
 
-真实任务 `cgn-campus-fill` 也跑了：发现 **p7 已不存在**（该 space 只有 p1，且是"新标签页"），
-系统把它记成 `FAILED / switch_section_failed` 并刹停，而不是像旧代码那样吞成"无红字"。
+真实任务 `cgn-campus-fill` 也跑了：它的 space 里 **p7 已不存在**（只剩 p1）。旧代码会把它吞成"无红字，本 section 完成"，
+第一次真跑时确实误报过；补上 `page label not found` / `managed pages in task space` 两个失败标记后复验：
+
+```
+Round 1  快照不可用，本轮判失败 → FAILED / snapshot_failed
+Round 2  同上（同一错误指纹）   → 刹车 same_error_twice
+共跑 2 轮，已填：[]
+```
+
+账本两行 `outcome=FAILED`、`proposed` 为"取快照/无法读取页面状态"，第二轮 `cost.brake=same_error_twice`——
+配置漂移现在会被明确刹停，不再伪装成完成。
 
 ### 真跑暴露并修掉的问题
 
@@ -247,13 +256,16 @@ Round 3  无红字 → 已是最后 section → NOOP → 任务完成
 | 下拉框用 click/fill 操作 | 新增 `select` 工具，且只认真正的 `<select>` |
 | 任务页需要先打开 | 任务配置新增 `start_url`，仅首轮 goto |
 | 冒烟跑污染正式账本/状态 | `REACT_DECISIONS` / `REACT_STATE` 环境变量隔离 |
+| `page label not found` 不在失败标记里，缺页仍报"完成" | 补标记 + 单测 `test_missing_page_label_is_snapshot_failed` |
 
-改动已提交到 `~/mini` 仓库：`26aba2b`（`react-run/` 原本未被跟踪，本次一并纳入）。
+改动已提交到 `~/mini` 仓库：`26aba2b`（主体）、`d33e47f`（缺页修复 + 单测）、`4487a77`（react-run 源码全部入库，运行时状态已 gitignore）。
 
 改动前备份：`react_v3.py.bak-20261118-decisions`、`TOOLS.md.bak-20261118-decisions`。
 
-**还没做的（需要真实环境，不是代码问题）**：
+**还没做的（都要真实环境，不是代码问题）**：
 
-1. 真实跑一轮（要浏览器 + LLAAT 夜间窗口），确认账本行与 `loop_state.json` 对得上；
+1. **真实任务页**：`cgn-campus-fill` 的配置指向 `p7`，但该 space 现在只有 `p1`，且已被冒烟页占住。
+   真实表单页已不在浏览器里，磁盘和浏览器历史上也找不到 URL（Chrome/Safari 历史受系统权限限制读不到）。
+   要跑真任务需要：给 `tasks/cgn-campus-fill.json` 填 `start_url`，或先把表单页开出来再改 `page` 指向；
 2. 五问答案的真实采集（要模型作答，当前只有记录口）；
 3. `selfsupply` 的真实 DeepSeek 调用（当前只验了打桩路径）。
