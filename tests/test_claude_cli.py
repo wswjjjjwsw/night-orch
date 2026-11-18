@@ -44,7 +44,10 @@ def _run(out: str = "", err: str = "", rc: int = 0, **kw):
 
     env = {"ORCH_CLAUDE_BIN": sys.executable}
     env.update(kw.pop("env", {}))
+    # 本文件约定全程离线：不探 LLAAT，直接把本地后端固定成假值。
     with mock.patch.dict(os.environ, env, clear=False), \
+         mock.patch.object(claude_cli, "_local_backend",
+                           lambda: ("http://127.0.0.1:18999", "test-model")), \
          mock.patch.object(claude_cli.subprocess, "Popen", fake_popen):
         res = claude_cli.run_claude("测试 prompt", workdir="/tmp", **kw)
     return res, seen["argv"]

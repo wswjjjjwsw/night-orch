@@ -1,6 +1,7 @@
 """tests.test_llaat_client —— LLAAT 客户端（只读连通性；不可达则 skip）。"""
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -16,6 +17,9 @@ class TestLlaatReadOnly(unittest.TestCase):
     """★ 全部是只读探测：不 submit、不起任何进程、不改 LLAAT 一个字节。"""
 
     def setUp(self) -> None:
+        # live 组：默认离线全绿，设 ORCH_LIVE=1 才连本机 LLAAT。
+        if os.environ.get("ORCH_LIVE") != "1":
+            raise unittest.SkipTest("live 组：需 ORCH_LIVE=1（需本机 LLAAT 在线）")
         self.cli = LlaatClient()
         try:
             self.health = self.cli.health()
