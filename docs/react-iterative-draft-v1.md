@@ -203,3 +203,26 @@ ssh macmini 'cd ~/night/orch && PYTHONPATH=src .venv/bin/python3 tools/check_lay
 3. **自供料走 leo-profile**：`mode="health"` 做健康、`mode="opportunity"` 产 meta 任务；只进待审队列。
 
 **下一步**：B0 基线复核 → B1 账本。B1 完成后本稿更新"已验"列。
+
+---
+
+## 10. 进度（2026-11-18 已验）
+
+| 批次 | 状态 | 落点 | 验证证据 |
+|---|---|---|---|
+| B0 基线复核 | ✅ | — | LLAAT `/health` ok（`window_open=false`，夜间窗口外）；`role_wrapper` / `react_v3` 均可导入 |
+| B1 决定账本 | ✅ | `decisions.py` | 4 个出口（NOOP/PASS/REWORK/FAILED）均落账；`(task_id, round)` 幂等；`dropped` 记录"其余红字排队"；`check` 能报缺轮/重复/恒空 |
+| 任务外置 | ✅ | `tasks/cgn-campus-fill.json` | `REACT_TASK` 切换；未知任务回退默认且 `page=p7` 不变 |
+| B2 优先级 + 刹车 | ✅ | `priority.py` / `brakes.py` | 算分确定性、频率阈值跳变、健康类硬覆盖、被砍次数加分；四条刹车线接入主循环，`cost.brake` 落账 |
+| B3 五问 + 影子 | ✅ | `sizing.py` | 五问字段校验；`should_shadow` 对 `(task_id, round)` 稳定可复现；rate=0 恒 0、rate=1 恒 1 |
+| B4 自供料 | ✅ | `selfsupply.py` | health / meta 走 `leo_profile_cli.ask`；无 `because` 直接拒收；只写 `pending.jsonl`，不执行 |
+
+离线测试：**37 项全绿**（macmini Python 3.9 与 MacBook 3.13 各跑一次）。
+
+改动前备份：`react_v3.py.bak-20261118-decisions`、`TOOLS.md.bak-20261118-decisions`。
+
+**还没做的（需要真实环境，不是代码问题）**：
+
+1. 真实跑一轮（要浏览器 + LLAAT 夜间窗口），确认账本行与 `loop_state.json` 对得上；
+2. 五问答案的真实采集（要模型作答，当前只有记录口）；
+3. `selfsupply` 的真实 DeepSeek 调用（当前只验了打桩路径）。
