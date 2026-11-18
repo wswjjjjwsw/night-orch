@@ -101,9 +101,29 @@
 ### 全量回归（Mac mini，权威）
 
 - 命令：`cd ~/night/orch && .venv/bin/python3 -m unittest discover -s tests`
-- 结果：Ran 369 tests；failures=1，errors=9。均为基线 live 组：
-  `test_claude_cli`（9）与 `test_llaat_client.test_health_键齐全`（1）。
+- **默认（离线）：Ran 369 tests，OK（skipped=4）** —— 2026-11-18 完成 live 组隔离（提交 `a4a1437`）。
+- 隔离前的红（10 条）与原因：
+  - `test_claude_cli`（9）：文件自称全程离线，实际会探 LLAAT `/health` 取 `tree_backend`；
+    现改为一律把 `_local_backend` 固定成假值，测试不再依赖本机服务。
+  - `test_llaat_client.TestLlaatReadOnly`（4）：真连本机 LLAAT，按约定改为 `ORCH_LIVE=1` 才跑。
 - 新增测试：合同/journal/产物/预算/注册/服务/认知/局部补丁/分层/内核独立/策略替换。
+
+### 未解决：LLAAT v1/v2 契约漂移（生产阻塞）
+
+`ORCH_LIVE=1` 跑 live 组，暴露出客户端与在跑服务不是同一代：
+
+- 8903 上在跑的是 `~/mini/llaat/v2/l4_core.py`（`service=l4-core-v2-bypass`），
+  `/health` 只有 `ok / window_open / night_window / queued_by_tier / queued / pending / running /
+  prefill_lanes / served_model / priority_policy`；
+- orch 的 `infrastructure/execution/llaat.py` 与 `claude_cli._local_backend()` 仍按 v1 取
+  `model_ok / judge_kinds / total_max / tree_backend`。
+
+直接后果：`_local_backend()` 在 v2 上一律 `ValueError: local backend unavailable or unsafe`，
+即 `run_claude()` 现在**起不了任何 node/tree 环节**（返回 `state=failed`，`cmd=[]`）。
+v2 的 health 里也没有 `base_url`，无法从这里推出 Anthropic 兼容代理地址。
+
+这需要拍板：orch 的 claude 后端是继续接 v1 的 `tree_backend`，还是改成读 v2 的
+`served_model` + 另行配置代理地址。**不猜，等决策。**
 
 ### 入口冒烟
 
